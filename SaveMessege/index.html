@@ -6,7 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0f172a" />
-    <title>Papa Send</title>
+    <title>VentaBand | Pro</title>
     <link rel="manifest" href="manifest.json" />
     <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/5968/5968756.png" />
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet" />
@@ -20,7 +20,7 @@
     <!-- AUTH SCREEN -->
     <div id="auth-screen" class="modal-overlay" style="display:flex;">
         <div class="modal-box">
-            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">Papa Send</h2>
+            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">VentaBand Pro</h2>
             <input type="text" id="reg-nick" class="auth-input" placeholder="Никнейм (только буквы/цифры)" style="display:none" />
             <input type="email" id="auth-email" class="auth-input" placeholder="Email" />
             <input type="password" id="auth-pass" class="auth-input" placeholder="Пароль" />
@@ -240,16 +240,11 @@
 
             <section class="settings-section">
                 <h3>Хранилище медиа</h3>
-                <p class="settings-help">Cloudinary: бесплатно 25 credits в месяц. Для загрузки нужны Cloud name и unsigned upload preset из аккаунта Cloudinary. В preset ограничь форматы и размер файла. Не вводи API secret.</p>
-                <label class="settings-field">Cloud name
-                    <input id="cloudinary-cloud-name" class="auth-input" autocomplete="off" placeholder="Например, my-cloud" />
+                <p class="settings-help">Catbox хранит фото, GIF, видео, голосовые сообщения и аватары по публичным ссылкам. Для загрузки браузеру нужен бесплатный Cloudflare Worker-прокси. Вставь URL Worker после его развёртывания. Не отправляй личные или чувствительные файлы. Максимальный размер — 95 MB, аватара — 10 MB.</p>
+                <label class="settings-field">URL Cloudflare Worker
+                    <input id="catbox-proxy-url" class="auth-input" autocomplete="url" inputmode="url" placeholder="https://ventaband-catbox-proxy.аккаунт.workers.dev" />
                 </label>
-                <label class="settings-field">Unsigned upload preset
-                    <input id="cloudinary-upload-preset" class="auth-input" autocomplete="off" placeholder="Имя preset" />
-                </label>
-                <button class="primary-btn" type="button" onclick="saveCloudinarySettings()">Сохранить настройки загрузки</button>
-                <p id="cloudinary-config-state" class="settings-help" aria-live="polite"></p>
-                <p class="settings-help">Загрузки по ссылке доступны получателям и могут расходовать квоту аккаунта.</p>
+                <button class="primary-btn" type="button" onclick="saveCatboxProxySettings()">Сохранить URL прокси</button>
             </section>
 
             <button class="primary-btn settings-logout" type="button" onclick="logoutUser()">
@@ -325,32 +320,6 @@
                 <option value="">Все отправители</option>
             </select>
             <div id="search-results" class="search-results"></div>
-            <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Закрыть</button>
-        </div>
-    </div>
-
-    <!-- STICKERS MODAL -->
-    <div id="modal-stickers" class="modal-overlay">
-        <div class="modal-box" style="max-width: 400px; max-height: 500px;">
-            <h3>Стикеры</h3>
-            <div class="stickers-grid" id="stickers-grid"></div>
-            <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Закрыть</button>
-        </div>
-    </div>
-
-    <!-- EMOJI PICKER MODAL -->
-    <div id="modal-emoji-picker" class="modal-overlay">
-        <div class="modal-box" style="max-width: 400px; max-height: 500px;">
-            <h3>Выберите эмодзи</h3>
-            <div class="emoji-categories">
-                <button class="emoji-cat-btn active" data-category="smileys" onclick="filterEmojis('smileys')">😊</button>
-                <button class="emoji-cat-btn" data-category="gestures" onclick="filterEmojis('gestures')">👋</button>
-                <button class="emoji-cat-btn" data-category="objects" onclick="filterEmojis('objects')">🎮</button>
-                <button class="emoji-cat-btn" data-category="nature" onclick="filterEmojis('nature')">🌲</button>
-                <button class="emoji-cat-btn" data-category="food" onclick="filterEmojis('food')">🍕</button>
-                <button class="emoji-cat-btn" data-category="travel" onclick="filterEmojis('travel')">✈️</button>
-            </div>
-            <div class="emoji-picker-grid" id="emoji-picker-grid"></div>
             <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Закрыть</button>
         </div>
     </div>
@@ -491,12 +460,6 @@
                 <input type="file" id="file-input" style="display:none" accept="image/*,video/*" />
                 <button class="primary-btn icon-btn" title="Файл" onclick="document.getElementById('file-input').click()">
                     <i class="fa-solid fa-paperclip"></i>
-                </button>
-                <button class="primary-btn icon-btn" title="Стикеры" onclick="openModal('modal-stickers')">
-                    <i class="fa-solid fa-face-grin-stars"></i>
-                </button>
-                <button class="primary-btn icon-btn" title="Эмодзи" onclick="openModal('modal-emoji-picker')">
-                    <i class="fa-solid fa-face-smile"></i>
                 </button>
                 <input type="text" id="input-msg" class="msg-input" placeholder="Сообщение..." />
                 <button class="primary-btn icon-btn voice-note-btn" id="voice-note-btn" title="Голосовое сообщение" aria-label="Голосовое сообщение">

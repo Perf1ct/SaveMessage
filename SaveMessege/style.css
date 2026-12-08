@@ -357,10 +357,6 @@ body {
 .theme-btn { padding: 12px; border-radius: 12px; border: 2px solid transparent; cursor: pointer; transition: 0.18s; font-weight: 600; color: #fff; }
 .theme-btn:hover { transform: translateY(-2px); border-color: var(--primary); box-shadow: 0 8px 24px rgba(124,58,237,0.12); }
 
-.stickers-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 15px 0; }
-.sticker-item { font-size: 30px; cursor: pointer; padding: 10px; border-radius: 10px; transition: all 0.16s; display: flex; align-items: center; justify-content: center; min-height: 50px; }
-.sticker-item:hover { background: var(--border); transform: scale(1.08); }
-
 /* ---------- SEARCH RESULTS ---------- */
 .search-results { max-height: 300px; overflow-y: auto; margin: 10px 0; }
 .search-result-item { padding: 10px; background: linear-gradient(180deg, rgba(255,255,255,0.01), rgba(255,255,255,0.00)); border-radius: 8px; margin-bottom: 8px; cursor: pointer; border-left: 3px solid transparent; }

@@ -34,11 +34,6 @@ const el = (id) => document.getElementById(id);
 const emojiList = ["👤", "🐱", "🐶", "🦊", "🚀", "🔥", "💎", "🎮", "💻", "👻", "🤖", "👽", "🌈", "🍕", "🧿"];
 
 // === STICKERS COLLECTION ===
-const stickersCollection = [
-    "👏", "🎉", "😂", "❤️", "🔥", "👍", "💯", "🎊",
-    "😍", "🤔", "😱", "🥳", "🚀", "💪", "🎯", "⚡"
-];
-
 // === THEMES ===
 const themes = [
     { name: 'Default', class: '', colors: { primary: '#6366f1' } },
@@ -59,7 +54,6 @@ let typingTimeout = null;
 let uploadProgress = null;
 let selectedUserProfile = null;
 let activeGroupId = null;
-let currentEmojiCategory = 'smileys';
 let voiceCallActive = false;
 let voiceCallStartTime = null;
 let voiceCallTimer = null;
@@ -157,15 +151,6 @@ async function getUniqueUserByNickname(nickname) {
     return { ...userDoc.data(), uid: userDoc.id };
 }
 
-// (unchanged) emojisByCategory, reactions, applyTheme, etc.
-const emojisByCategory = {
-    smileys: ['😊', '😂', '❤️', '😍', '🤔', '😎', '🥳', '😢', '😡', '🤗', '😴', '😷', '🤮', '🤬', '😈'],
-    gestures: ['👋', '👍', '👎', '👏', '🙌', '🤝', '👊', '✊', '🤲', '🙏', '💪', '🦾'],
-    objects: ['🎮', '🎸', '🎹', '🎯', '🎲', '🎪', '🎭', '🎬', '📷', '📱', '💻', '⌚'],
-    nature: ['🌲', '🌳', '🌴', '🌵', '🌾', '🌿', '☘️', '🍀', '🍁', '🍂', '🌸', '🌺'],
-    food: ['🍕', '🍔', '🍟', '🌭', '🍿', '🍗', '🍖', '🍝', '🍜', '🍱', '🍣', '🍰'],
-    travel: ['✈️', '🚁', '🚂', '🚄', '🚅', '🚆', '🚇', '🚈', '🚉', '🚊', '🚝', '🚞']
-};
 const reactions = ['👍', '❤️', '😂', '😢', '😡', '🔥'];
 
 // === THEME SYSTEM ===
@@ -859,23 +844,6 @@ window.toggleRecording = () => {
     }
 };
 
-// === STICKERS ===
-window.loadStickers = () => {
-    const grid = el('stickers-grid');
-    if (!grid) return;
-    grid.innerHTML = '';
-    stickersCollection.forEach(sticker => {
-        const span = document.createElement('span');
-        span.className = 'sticker-item';
-        span.innerText = sticker;
-        span.onclick = () => {
-            if (el('input-msg')) el('input-msg').value += sticker;
-            closeAllModals();
-        };
-        grid.appendChild(span);
-    });
-};
-
 // === AUTHENTICATION ===
 if (el('auth-toggle')) {
     el('auth-toggle').onclick = () => {
@@ -972,9 +940,7 @@ onAuthStateChanged(auth, async (u) => {
         setupPresence();
         loadChats();
         listenForIncomingCallsRTDB();
-        loadEmojiGrid('smileys');
         loadThemePicker();
-        loadStickers();
     } else {
         user = null;
         if (el('auth-screen')) el('auth-screen').style.display = 'flex';
@@ -1048,8 +1014,8 @@ if (el('file-input')) {
         const fileName = file.name;
         const fileSize = file.size;
 
-        if (fileSize > 100 * 1024 * 1024) {
-            alert('❌ Файл слишком большой (макс 100MB)');
+        if (fileSize > 95 * 1024 * 1024) {
+            alert('❌ Файл слишком большой (макс 95 MB)');
             return;
         }
 
@@ -1062,10 +1028,8 @@ if (el('file-input')) {
 
         try {
             let url;
-            if (fileType.startsWith('video/')) {
-                url = await uploadFileToCloudinary(file);
-            } else if (fileType.startsWith('image/')) {
-                url = await uploadFileToCloudinary(file, 'image');
+            if (fileType.startsWith('video/') || fileType.startsWith('image/')) {
+                url = await uploadFileToCatbox(file);
             } else {
                 alert('⚠️ Поддерживаются только видео и изображения');
                 return;
@@ -1085,32 +1049,36 @@ if (el('file-input')) {
     });
 }
 
-async function uploadFileToCloudinary(file, resourceType = 'video', { allowAudio = false } = {}) {
-    const cloudName = localStorage.getItem('cloudinaryCloudName')?.trim();
-    const uploadPreset = localStorage.getItem('cloudinaryUploadPreset')?.trim();
-    if (!cloudName || !uploadPreset) {
-        throw new Error("Сначала укажите Cloud name и unsigned upload preset в настройках.");
-    }
-    if (!/^[a-z0-9-]+$/i.test(cloudName) || !/^[a-z0-9_-]+$/i.test(uploadPreset)) {
-        throw new Error("Проверьте Cloud name и имя upload preset в настройках.");
+async function uploadFileToCatbox(file, { allowAudio = false } = {}) {
+    const proxyUrl = localStorage.getItem('catboxProxyUrl')?.trim();
+    if (!proxyUrl) {
+        throw new Error("Сначала разверни Cloudflare Worker и сохрани его URL в настройках.");
     }
     const isImage = file.type.startsWith('image/');
     const isVideo = file.type.startsWith('video/');
     const isAudio = allowAudio && file.type.startsWith('audio/');
-    if ((resourceType === 'image' && !isImage) ||
-        (resourceType === 'video' && !isVideo && !isAudio) ||
-        !['image', 'video'].includes(resourceType)) {
+    if (!isImage && !isVideo && !isAudio) {
         throw new Error("Поддерживаются только фото, GIF, видео и голосовые сообщения.");
     }
-    if (file.size > 100 * 1024 * 1024) {
-        throw new Error("Максимальный размер файла — 100 MB.");
+    if (file.size > 95 * 1024 * 1024) {
+        throw new Error("Максимальный размер файла — 95 MB.");
     }
+    let endpoint;
+    try {
+        endpoint = new URL(proxyUrl);
+    } catch (error) {
+        throw new Error("Проверь URL Cloudflare Worker в настройках.");
+    }
+    if (endpoint.protocol !== 'https:' || !endpoint.hostname.startsWith('ventaband-catbox-proxy.') ||
+        !endpoint.hostname.endsWith('.workers.dev') || endpoint.port ||
+        endpoint.pathname !== '/' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+        throw new Error("Укажи корневой HTTPS URL своего VentaBand Catbox Worker.");
+    }
+    const firebaseUser = auth.currentUser;
+    if (!firebaseUser) throw new Error("Войди в аккаунт, чтобы загружать файлы.");
+    const idToken = await firebaseUser.getIdToken();
 
     return new Promise((resolve, reject) => {
-        const formData = new FormData();
-        formData.append("file", file);
-        formData.append("upload_preset", uploadPreset);
-
         const xhr = new XMLHttpRequest();
 
         xhr.upload.addEventListener('progress', (e) => {
@@ -1121,27 +1089,34 @@ async function uploadFileToCloudinary(file, resourceType = 'video', { allowAudio
         });
 
         xhr.addEventListener('load', () => {
-            let response;
-            try {
-                response = JSON.parse(xhr.responseText);
-            } catch (error) {
-                reject(new Error("Cloudinary вернул некорректный ответ."));
-                return;
-            }
+            const responseUrl = xhr.responseText.trim();
             if (xhr.status < 200 || xhr.status >= 300) {
-                reject(new Error(response.error?.message || "Не удалось загрузить файл в Cloudinary."));
+                reject(new Error(responseUrl.slice(0, 200) || "Не удалось загрузить файл через прокси."));
                 return;
             }
-            if (response.secure_url) resolve(response.secure_url);
-            else reject(new Error("Cloudinary не вернул ссылку на файл."));
+            try {
+                const url = new URL(responseUrl);
+                if (url.protocol === 'https:' && url.hostname === 'files.catbox.moe') {
+                    resolve(url.href);
+                    return;
+                }
+            } catch (error) {
+                reject(new Error("Прокси вернул некорректный адрес файла."));
+                return;
+            }
+            reject(new Error("Прокси не вернул ссылку Catbox."));
         });
 
         xhr.addEventListener('error', () => {
-            reject(new Error("Сетевая ошибка при загрузке файла в Cloudinary."));
+            reject(new Error("Не удалось связаться с прокси. Проверь URL и подключение."));
         });
 
-        xhr.open("POST", `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`);
-        xhr.send(formData);
+        xhr.open("POST", endpoint.href);
+        xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+        xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'upload.bin'));
+        xhr.setRequestHeader('X-File-Size', String(file.size));
+        xhr.send(file);
     });
 }
 
@@ -1225,7 +1200,7 @@ window.uploadAvatarPhoto = async () => {
             if (!file.type.startsWith('image/')) throw new Error("Выберите изображение");
             if (file.size > 10 * 1024 * 1024) throw new Error("Аватар должен быть меньше 10 MB.");
             showUploadProgress();
-            const avatarUrl = await uploadFileToCloudinary(file, 'image');
+            const avatarUrl = await uploadFileToCatbox(file);
             await updateDoc(doc(db, "users", user.uid), { avatarUrl });
             user.avatarUrl = avatarUrl;
             updateAvatarDisplay();
@@ -1689,10 +1664,10 @@ async function stopVoiceNote(cancel = false) {
         const blob = new Blob(voiceNoteChunks, { type: recorder.mimeType || 'audio/webm' });
         voiceNoteChunks = [];
         try {
-            const url = await uploadVoiceToCloudinary(blob);
+            const url = await uploadVoiceToCatbox(blob);
             await sendMediaMsg(url, 'voice');
         } catch (e) {
-            alert('Не удалось загрузить голосовое сообщение');
+            alert(`Не удалось загрузить голосовое сообщение: ${e.message || e}`);
             console.error(e);
         }
     };
@@ -1735,9 +1710,9 @@ if (el('voice-note-btn')) {
     });
 }
 
-async function uploadVoiceToCloudinary(blob) {
+async function uploadVoiceToCatbox(blob) {
     const file = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type });
-    return uploadFileToCloudinary(file, 'video', { allowAudio: true });
+    return uploadFileToCatbox(file, { allowAudio: true });
 }
 
 window.toggleVoicePlayback = (button, url) => {
@@ -2771,7 +2746,7 @@ window.uploadGroupAvatar = async () => {
             if (!file.type.startsWith('image/')) throw new Error("Выберите изображение");
             if (file.size > 10 * 1024 * 1024) throw new Error("Аватар группы должен быть меньше 10 MB.");
             showUploadProgress();
-            const avatarUrl = await uploadFileToCloudinary(file, 'image');
+            const avatarUrl = await uploadFileToCatbox(file);
             await updateDoc(doc(db, "chats", activeGroupId), { groupAvatarUrl: avatarUrl });
             el('group-avatar').innerHTML = `<img src="${avatarUrl}" style="width:100%; height:100%; border-radius:12px; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
             alert('✅ Аватар обновлен!');
@@ -2808,37 +2783,6 @@ window.deleteGroup = async () => {
     }
 };
 
-// === EMOJI PICKER ===
-window.filterEmojis = (category) => {
-    currentEmojiCategory = category;
-    document.querySelectorAll('.emoji-cat-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.category === category);
-    });
-    loadEmojiGrid(category);
-};
-
-window.loadEmojiGrid = (category) => {
-    const grid = el('emoji-picker-grid');
-    if (!grid) return;
-    grid.innerHTML = '';
-
-    emojisByCategory[category].forEach(emoji => {
-        const span = document.createElement('span');
-        span.className = 'emoji-picker-item';
-        span.innerText = emoji;
-        span.onclick = () => insertEmoji(emoji);
-        grid.appendChild(span);
-    });
-};
-
-window.insertEmoji = (emoji) => {
-    const input = el('input-msg');
-    if (!input) return;
-    input.value += emoji;
-    input.focus();
-    closeAllModals();
-};
-
 // === SETTINGS ===
 function refreshSettingsControls() {
     const controls = {
@@ -2847,9 +2791,7 @@ function refreshSettingsControls() {
         autoLoadMedia: el('auto-load-media-setting'),
         onlineVisibility: el('online-visibility-setting'),
         messageSize: el('message-size-setting'),
-        cloudName: el('cloudinary-cloud-name'),
-        uploadPreset: el('cloudinary-upload-preset'),
-        cloudStatus: el('cloudinary-config-state'),
+        catboxProxyUrl: el('catbox-proxy-url'),
         settingsAvatar: el('settings-avatar'),
         settingsNick: el('settings-nick')
     };
@@ -2862,13 +2804,7 @@ function refreshSettingsControls() {
         controls.messageSize.value = localStorage.getItem('messageTextSize') || '14px';
         document.documentElement.style.setProperty('--message-font-size', controls.messageSize.value);
     }
-    if (controls.cloudName) controls.cloudName.value = localStorage.getItem('cloudinaryCloudName') || '';
-    if (controls.uploadPreset) controls.uploadPreset.value = localStorage.getItem('cloudinaryUploadPreset') || '';
-    if (controls.cloudStatus) {
-        controls.cloudStatus.textContent = localStorage.getItem('cloudinaryCloudName') && localStorage.getItem('cloudinaryUploadPreset')
-            ? 'Cloudinary настроен на этом устройстве.'
-            : 'Сначала создай unsigned preset в Cloudinary и заполни оба поля.';
-    }
+    if (controls.catboxProxyUrl) controls.catboxProxyUrl.value = localStorage.getItem('catboxProxyUrl') || '';
     if (controls.settingsAvatar && user) controls.settingsAvatar.innerHTML = getAvatarHtml(user);
     if (controls.settingsNick && user) controls.settingsNick.innerText = '@' + (user.nickname || 'user');
 }
@@ -2933,18 +2869,24 @@ window.toggleOnlineVisibility = async (enabled) => {
     refreshSettingsControls();
 };
 
-window.saveCloudinarySettings = () => {
-    const cloudName = el('cloudinary-cloud-name')?.value.trim() || '';
-    const uploadPreset = el('cloudinary-upload-preset')?.value.trim() || '';
-    if (!cloudName || !uploadPreset || !/^[a-z0-9-]+$/i.test(cloudName) || !/^[a-z0-9_-]+$/i.test(uploadPreset)) {
-        alert("Укажи корректные Cloud name и имя unsigned upload preset.");
+window.saveCatboxProxySettings = () => {
+    const proxyUrl = el('catbox-proxy-url')?.value.trim() || '';
+    let endpoint;
+    try {
+        endpoint = new URL(proxyUrl);
+    } catch (error) {
+        alert("Вставь полный HTTPS URL развёрнутого Cloudflare Worker.");
         return;
     }
-
-    localStorage.setItem('cloudinaryCloudName', cloudName);
-    localStorage.setItem('cloudinaryUploadPreset', uploadPreset);
+    if (endpoint.protocol !== 'https:' || !endpoint.hostname.startsWith('ventaband-catbox-proxy.') ||
+        !endpoint.hostname.endsWith('.workers.dev') || endpoint.port ||
+        endpoint.pathname !== '/' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+        alert("Укажи корневой HTTPS URL своего VentaBand Catbox Worker.");
+        return;
+    }
+    localStorage.setItem('catboxProxyUrl', endpoint.href.replace(/\/+$/, ''));
     refreshSettingsControls();
-    alert("Настройки Cloudinary сохранены на этом устройстве.");
+    alert("URL Catbox-прокси сохранён на этом устройстве.");
 };
 
 window.openBlockedUsers = async () => {
@@ -2998,9 +2940,7 @@ window.clearDrafts = () => {
 // === INITIALIZE ===
 document.addEventListener('DOMContentLoaded', () => {
     applyTheme();
-    loadEmojiGrid('smileys');
     loadThemePicker();
-    loadStickers();
     refreshSettingsControls();
 
     document.querySelectorAll('.compact-menu-panel').forEach(panel => {

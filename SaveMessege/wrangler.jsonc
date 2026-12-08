@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ventaband-catbox-proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": true,
+  "vars": {
+    "FIREBASE_API_KEY": "AIzaSyAcMsgBVcDaNVaT50QBLG0CHEI8UUebeW4"
+  },
+  "ratelimits": [
+    {
+      "name": "UPLOAD_LIMITER",
+      "namespace_id": "176884444601",
+      "simple": {
+        "limit": 5,
+        "period": 60
+      }
+    }
+  ]
+}
