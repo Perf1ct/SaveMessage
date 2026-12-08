@@ -188,37 +188,99 @@
     </div>
 
     <!-- SETTINGS MODAL -->
-    <div id="modal-settings" class="modal-overlay">
-        <div class="modal-box">
-            <h3>Настройки</h3>
-            <div class="settings-list">
-                <button class="setting-item" onclick="openModal('modal-themes')">
-                    <i class="fa-solid fa-palette"></i>
-                    <span>Темы</span>
+    <div id="modal-settings" class="modal-overlay settings-overlay">
+        <div class="modal-box settings-page" role="dialog" aria-labelledby="settings-title">
+            <header class="settings-page-header">
+                <button class="settings-back-btn" type="button" onclick="closeAllModals()" aria-label="Закрыть настройки">
+                    <i class="fa-solid fa-arrow-left"></i>
                 </button>
-                <button class="setting-item" onclick="toggleNotifications()">
-                    <i class="fa-solid fa-bell"></i>
-                    <span>Уведомления</span>
-                    <i class="fa-solid fa-toggle-on" id="notif-toggle"></i>
-                </button>
-                <button class="setting-item" onclick="openModal('modal-backup')">
-                    <i class="fa-solid fa-cloud-arrow-up"></i>
-                    <span>Резервная копия</span>
-                </button>
-                <button class="setting-item" onclick="clearCache()">
-                    <i class="fa-solid fa-trash"></i>
-                    <span>Очистить кэш</span>
-                </button>
-                <button class="setting-item" onclick="toggleDarkMode()" id="theme-toggle">
-                    <i class="fa-solid fa-moon"></i>
-                    <span>Тёмный/Светлый</span>
-                    <i class="fa-solid fa-circle" style="opacity:0.9; color:var(--primary)"></i>
-                </button>
+                <h2 id="settings-title">Настройки</h2>
+            </header>
+            <div class="settings-account">
+                <div id="settings-avatar" class="avatar">👤</div>
+                <div><strong id="settings-nick">@user</strong><small>Профиль и приложение</small></div>
+                <button class="settings-edit-profile" type="button" onclick="closeAllModals(); openProfile()">Профиль</button>
             </div>
-            <button class="primary-btn" style="background:#ef4444;" onclick="logoutUser()">
+
+            <section class="settings-section">
+                <h3>Внешний вид</h3>
+                <button class="setting-item" type="button" onclick="openModal('modal-themes')">
+                    <span><i class="fa-solid fa-palette"></i> Тема оформления</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+                <label class="setting-item" for="dark-mode-setting">
+                    <span><i class="fa-solid fa-circle-half-stroke"></i> Тёмная тема</span>
+                    <input id="dark-mode-setting" type="checkbox" onchange="toggleDarkMode()" />
+                </label>
+                <label class="setting-item" for="message-size-setting">
+                    <span><i class="fa-solid fa-text-height"></i> Размер текста сообщений</span>
+                    <select id="message-size-setting" onchange="saveMessageTextSize(this.value)">
+                        <option value="13px">Маленький</option>
+                        <option value="14px">Обычный</option>
+                        <option value="17px">Большой</option>
+                    </select>
+                </label>
+            </section>
+
+            <section class="settings-section">
+                <h3>Уведомления и данные</h3>
+                <label class="setting-item" for="notifications-setting">
+                    <span><i class="fa-solid fa-bell"></i> Уведомления браузера</span>
+                    <input id="notifications-setting" type="checkbox" onchange="toggleNotifications(this.checked)" />
+                </label>
+                <label class="setting-item" for="auto-load-media-setting">
+                    <span><i class="fa-solid fa-mobile-screen"></i> Загружать медиа автоматически</span>
+                    <input id="auto-load-media-setting" type="checkbox" onchange="toggleAutoLoadMedia(this.checked)" />
+                </label>
+                <button class="setting-item" type="button" onclick="openModal('modal-backup')">
+                    <span><i class="fa-solid fa-cloud-arrow-up"></i> Резервная копия чатов</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+                <button class="setting-item" type="button" onclick="clearDrafts()">
+                    <span><i class="fa-solid fa-trash"></i> Удалить локальные черновики</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+            </section>
+
+            <section class="settings-section">
+                <h3>Приватность</h3>
+                <label class="setting-item" for="online-visibility-setting">
+                    <span><i class="fa-solid fa-eye"></i> Показывать статус «В сети»</span>
+                    <input id="online-visibility-setting" type="checkbox" onchange="toggleOnlineVisibility(this.checked)" />
+                </label>
+                <button class="setting-item" type="button" onclick="openBlockedUsers()">
+                    <span><i class="fa-solid fa-user-slash"></i> Заблокированные пользователи</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+            </section>
+
+            <section class="settings-section">
+                <h3>Хранилище медиа</h3>
+                <p class="settings-help">Cloudinary: бесплатно 25 credits в месяц. Для загрузки нужны Cloud name и unsigned upload preset из аккаунта Cloudinary. В preset ограничь форматы и размер файла. Не вводи API secret.</p>
+                <label class="settings-field">Cloud name
+                    <input id="cloudinary-cloud-name" class="auth-input" autocomplete="off" placeholder="Например, my-cloud" />
+                </label>
+                <label class="settings-field">Unsigned upload preset
+                    <input id="cloudinary-upload-preset" class="auth-input" autocomplete="off" placeholder="Имя preset" />
+                </label>
+                <button class="primary-btn" type="button" onclick="saveCloudinarySettings()">Сохранить настройки загрузки</button>
+                <p id="cloudinary-config-state" class="settings-help" aria-live="polite"></p>
+                <p class="settings-help">Загрузки по ссылке доступны получателям и могут расходовать квоту аккаунта.</p>
+            </section>
+
+            <button class="primary-btn settings-logout" type="button" onclick="logoutUser()">
                 <i class="fa-solid fa-sign-out-alt"></i> Выйти
             </button>
-            <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Закрыть</button>
+        </div>
+    </div>
+
+    <div id="modal-blocked-users" class="modal-overlay settings-overlay">
+        <div class="modal-box blocked-users-page" role="dialog" aria-labelledby="blocked-users-title">
+            <div class="settings-page-header">
+                <button class="settings-back-btn" type="button" onclick="openSettings()" aria-label="Назад к настройкам">
+                    <i class="fa-solid fa-arrow-left"></i>
+                </button>
+                <h2 id="blocked-users-title">Заблокированные</h2>
+            </div>
+            <div id="blocked-users-list" class="blocked-users-list"></div>
+            <p class="settings-help">Список хранится только на этом устройстве: скрывает сообщения здесь, но не запрещает отправку с другого устройства или аккаунта.</p>
+            <button class="primary-btn" type="button" onclick="openSettings()">Готово</button>
         </div>
     </div>
 
@@ -366,7 +428,7 @@
                         <i class="fa-solid fa-address-book" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-contacts')" title="Контакты"></i>
                         <i class="fa-solid fa-magnifying-glass" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-search')" title="Поиск"></i>
                         <!-- Настройки прямо в хедере (ПК) -->
-                        <i class="fa-solid fa-sliders-h" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-settings')" title="Настройки"></i>
+                        <i class="fa-solid fa-sliders-h" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openSettings()" title="Настройки"></i>
                         <div id="my-avatar" class="avatar" style="width:35px; height:35px; font-size:16px; cursor:pointer;" onclick="openProfile()">👤</div>
                     </div>
                 </div>
@@ -390,6 +452,9 @@
                     <div id="typing-indicator" class="typing-label" style="display:none; font-size:11px;">печатает...</div>
                     <div id="advanced-status" style="font-size:11px; color:var(--primary);">Не в сети</div>
                 </div>
+                <button class="header-icon-btn mobile-settings-btn" type="button" onclick="openSettings()" title="Настройки" aria-label="Настройки">
+                    <i class="fa-solid fa-gear"></i>
+                </button>
                 <div style="display:flex; gap:12px; align-items:center; flex-shrink:0;">
                     <button class="header-icon-btn" id="btn-pin" style="display:none;" onclick="togglePinMessage()" title="Закрепить">
                         <i class="fa-solid fa-thumbtack"></i>
@@ -424,7 +489,7 @@
             </div>
 
             <div class="input-bar">
-                <input type="file" id="file-input" style="display:none" accept="image/*, video/mp4, video/webm, image/gif, .pdf, .doc, .docx, .txt" />
+                <input type="file" id="file-input" style="display:none" accept="image/*,video/*" />
                 <button class="primary-btn icon-btn" title="Файл" onclick="document.getElementById('file-input').click()">
                     <i class="fa-solid fa-paperclip"></i>
                 </button>
@@ -448,11 +513,11 @@
 
     <!-- BOTTOM PANEL FOR MOBILE -->
     <div class="bottom-panel-mobile" id="mobile-panel">
-        <button class="panel-btn" onclick="openModal('modal-settings')" title="Настройки">
+        <button class="panel-btn" onclick="openSettings()" title="Настройки">
             <i class="fa-solid fa-sliders-h"></i>
             <span class="panel-label">Настройки</span>
         </button>
-        <button class="panel-btn" onclick="document.getElementById('app').classList.toggle('show-chat')" title="Чаты">
+        <button class="panel-btn" onclick="closeChat()" title="Чаты">
             <i class="fa-solid fa-comments"></i>
             <span class="panel-label">Чаты</span>
         </button>
