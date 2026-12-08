@@ -4,7 +4,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebas
 import {
   getFirestore, collection, addDoc, onSnapshot, query, where, orderBy,
   serverTimestamp, doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc,
-  arrayUnion, limit, increment
+  arrayUnion, limit, increment, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
 import {
   getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -32,7 +32,6 @@ const auth = getAuth(app);
 
 const el = (id) => document.getElementById(id);
 const emojiList = ["👤", "🐱", "🐶", "🦊", "🚀", "🔥", "💎", "🎮", "💻", "👻", "🤖", "👽", "🌈", "🍕", "🧿"];
-const IMGBB_API_KEY = "95e763ded833904428150d90c7a12f6b";
 
 // === STICKERS COLLECTION ===
 const stickersCollection = [
@@ -70,10 +69,13 @@ let screenSharing = false;
 let localStream = null;
 let peers = {};
 let currentCallRoom = null;
+let currentCallMembers = [];
 let isDarkMode = localStorage.getItem('darkMode') !== 'false';
 let newMessagesCount = 0;
 let isScrolledToBottom = true;
-let callListeners = {};
+let callListeners = [];
+let peerListeners = {};
+let pendingCallType = null;
 let isRecording = false;
 let mediaRecorder = null;
 let recordedChunks = [];
@@ -89,6 +91,11 @@ let voiceNoteStream = null;
 let voiceNoteTimer = null;
 let blockedUsers = JSON.parse(localStorage.getItem('blockedUsers') || '[]');
 let mutedChats = JSON.parse(localStorage.getItem('mutedChats') || '[]');
+let autoLoadMedia = localStorage.getItem('autoLoadMedia') !== 'false';
+let showOnlineStatus = true;
+let deferredMedia = new Map();
+let notificationChatData = [];
+let notificationListeners = new Map();
 
 // remote audio element (for voice calls autoplay handling)
 const remoteAudio = el('remote-audio');
@@ -120,8 +127,13 @@ function applyTheme() {
 window.changeTheme = (themeClass) => {
     selectedTheme = themeClass;
     localStorage.setItem('selectedTheme', themeClass);
+    if (themeClass) {
+        isDarkMode = themeClass !== 'light-mode';
+        localStorage.setItem('darkMode', isDarkMode);
+    }
     applyTheme();
     closeAllModals();
+    refreshSettingsControls();
 };
 
 window.loadThemePicker = () => {
@@ -140,7 +152,7 @@ window.loadThemePicker = () => {
 
 // === NOTIFICATIONS ===
 function playNotificationSound() {
-    if (localStorage.getItem('notifications') !== 'false') {
+    if (localStorage.getItem('notifications') === 'true') {
         const sounds = {
             message: 'https://assets.mixkit.co/active_storage/sfx/2872/2872-preview.mp3'
         };
@@ -156,14 +168,73 @@ async function requestBrowserNotifications() {
     return Notification.permission === 'granted';
 }
 
-function notifyAboutMessage(message, chatName) {
-    if (!('Notification' in window) || localStorage.getItem('notifications') === 'false' || !document.hidden) return;
-    if (mutedChats.includes(activeChatId)) return;
+function notifyAboutMessage(message, chatName, chatId) {
+    if (localStorage.getItem('notifications') !== 'true') return;
+    if (mutedChats.includes(chatId)) return;
+    if (!document.hidden) {
+        playNotificationSound();
+        return;
+    }
+    if (!('Notification' in window)) return;
     if (Notification.permission === 'granted') {
         new Notification(`Новое сообщение в ${chatName || 'VentaBand'}`, {
             body: message.type === 'voice' ? '🎙️ Голосовое сообщение' : (message.text || 'Медиа').substring(0, 120),
             icon: document.querySelector('link[rel="apple-touch-icon"]')?.href
         });
+    }
+}
+
+function syncNotificationListeners() {
+    const shouldListen = localStorage.getItem('notifications') === 'true';
+    const chatIds = new Set(notificationChatData.map(chat => chat.id));
+
+    for (const [chatId, unsubscribe] of notificationListeners) {
+        if (!shouldListen || !chatIds.has(chatId)) {
+            unsubscribe();
+            notificationListeners.delete(chatId);
+        }
+    }
+    if (!shouldListen) return;
+
+    for (const chat of notificationChatData) {
+        if (notificationListeners.has(chat.id)) continue;
+        const messagesQuery = query(
+            collection(db, `chats/${chat.id}/messages`),
+            orderBy('createdAt', 'desc'),
+            limit(1)
+        );
+        let isInitialSnapshot = true;
+        let lastMessageId = null;
+        let lastTimestamp = null;
+        notificationListeners.set(chat.id, onSnapshot(messagesQuery, (snap) => {
+            if (isInitialSnapshot) {
+                isInitialSnapshot = false;
+                if (!snap.empty) {
+                    lastMessageId = snap.docs[0].id;
+                    lastTimestamp = snap.docs[0].data().createdAt || null;
+                }
+                return;
+            }
+            if (snap.empty) return;
+            const latestDoc = snap.docs[0];
+            if (lastMessageId === latestDoc.id) return;
+            lastMessageId = latestDoc.id;
+            const message = latestDoc.data();
+            const previousTimestamp = lastTimestamp;
+            const timestamp = message.createdAt || null;
+            const isNewer = timestamp && previousTimestamp && (
+                timestamp.seconds > previousTimestamp.seconds ||
+                (timestamp.seconds === previousTimestamp.seconds && timestamp.nanoseconds > previousTimestamp.nanoseconds)
+            );
+            lastTimestamp = timestamp;
+            if (timestamp && previousTimestamp && !isNewer) return;
+            if (message.senderId === user?.uid) return;
+            const otherId = chat.members?.find(memberId => memberId !== user.uid);
+            const name = chat.type === 'dm' ? chat.nicks?.[otherId] : chat.name;
+            notifyAboutMessage(message, name, chat.id);
+        }, (error) => {
+            console.error(`Notification listener failed for chat ${chat.id}:`, error);
+        }));
     }
 }
 
@@ -207,7 +278,7 @@ async function setOnlineStatus(status) {
     if (user?.uid) {
         try {
             await updateDoc(doc(db, "users", user.uid), {
-                isOnline: status,
+                isOnline: status && user.showOnlineStatus !== false,
                 lastSeen: serverTimestamp()
             });
         } catch (e) {
@@ -494,30 +565,100 @@ function displaySearchResults() {
     });
 }
 
+function renderMessageMedia(slot, media) {
+    let url;
+    try {
+        url = new URL(media.url);
+        if (url.protocol !== 'https:') throw new Error("Unsupported media URL");
+    } catch (error) {
+        slot.textContent = 'Ссылка на медиа недействительна.';
+        return;
+    }
+
+    const element = media.type === 'image'
+        ? document.createElement('img')
+        : document.createElement('video');
+    element.className = 'message-media';
+    element.src = url.href;
+
+    if (media.type === 'image') {
+        element.alt = 'Фото или GIF';
+        element.loading = 'lazy';
+        element.decoding = 'async';
+        element.addEventListener('click', () => window.open(url.href, '_blank', 'noopener,noreferrer'));
+    } else {
+        element.controls = true;
+        element.playsInline = true;
+        element.preload = 'none';
+    }
+
+    element.addEventListener('error', () => {
+        slot.textContent = 'Не удалось загрузить медиа.';
+    }, { once: true });
+    slot.replaceChildren(element);
+}
+
+window.loadDeferredMedia = (button) => {
+    const media = deferredMedia.get(button.dataset.messageId);
+    const slot = button.closest('.message-media-slot');
+    if (!media || !slot) return;
+    deferredMedia.delete(button.dataset.messageId);
+    renderMessageMedia(slot, media);
+};
+
 // === EXPORT & IMPORT ===
+function serializeBackupValue(value) {
+    if (value && typeof value.toDate === 'function') {
+        return { __ventaBandTimestamp: value.toDate().toISOString() };
+    }
+    if (value instanceof Date) return { __ventaBandTimestamp: value.toISOString() };
+    if (Array.isArray(value)) return value.map(serializeBackupValue);
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, serializeBackupValue(item)]));
+    }
+    return value;
+}
+
+function restoreBackupValue(value) {
+    if (Array.isArray(value)) return value.map(restoreBackupValue);
+    if (value && typeof value === 'object') {
+        if (typeof value.__ventaBandTimestamp === 'string') {
+            const date = new Date(value.__ventaBandTimestamp);
+            if (!Number.isNaN(date.getTime())) return date;
+        }
+        if (value.type === 'firestore/timestamp/1.0' && value.seconds != null) {
+            return new Date(Number(value.seconds) * 1000 + Number(value.nanoseconds || 0) / 1e6);
+        }
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, restoreBackupValue(item)]));
+    }
+    return value;
+}
+
 window.exportChats = async () => {
     try {
         const q = query(collection(db, "chats"), where("members", "array-contains", user.uid));
         const snap = await getDocs(q);
-        
-        let data = {
+
+        const data = {
+            format: 'ventaband-backup',
+            version: 2,
+            userId: user.uid,
             user: user?.nickname || '',
             exportDate: new Date().toISOString(),
             chats: []
         };
         
         for (const chatDoc of snap.docs) {
-            const chat = chatDoc.data();
+            const chat = serializeBackupValue(chatDoc.data());
             const messagesSnap = await getDocs(collection(db, `chats/${chatDoc.id}/messages`));
-            const messages = [];
-            
-            messagesSnap.forEach(msgDoc => {
-                messages.push(msgDoc.data());
-            });
-            
+
             data.chats.push({
-                ...chat,
-                messages: messages
+                id: chatDoc.id,
+                data: chat,
+                messages: messagesSnap.docs.map(msgDoc => ({
+                    id: msgDoc.id,
+                    data: serializeBackupValue(msgDoc.data())
+                }))
             });
         }
         
@@ -527,12 +668,12 @@ window.exportChats = async () => {
         a.href = url;
         a.download = `safemessage-backup-${Date.now()}.json`;
         a.click();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         
-        alert('✅ Резервная копия скачана!');
+        alert(`Резервная копия скачана. Чатов: ${data.chats.length}.`);
     } catch (e) {
         console.error(e);
-        alert('❌ Ошибка при экспорте');
+        alert('Не удалось создать резервную копию: ' + (e.message || e));
     }
 };
 
@@ -546,18 +687,70 @@ if (importFileInput) {
     importFileInput.addEventListener('change', async (e) => {
         const file = e.target.files[0];
         if (!file) return;
-        
-        const reader = new FileReader();
-        reader.onload = async (event) => {
-            try {
-                const data = JSON.parse(event.target.result);
-                alert(`✅ Импортировано ${data.chats?.length || 0} чатов. Синхронизация началась.`);
-                // Полная синхронизация требует дополнительной логики
-            } catch (err) {
-                alert('❌ Ошибка при импорте');
+
+        try {
+            const backup = JSON.parse(await file.text());
+            if (!Array.isArray(backup.chats)) throw new Error("В файле нет списка чатов.");
+            if (backup.userId && backup.userId !== user?.uid) {
+                throw new Error("Эта копия создана для другого аккаунта.");
             }
-        };
-        reader.readAsText(file);
+            if (!backup.userId && backup.user && backup.user !== user?.nickname) {
+                throw new Error("Импортируй копию, созданную под своим аккаунтом.");
+            }
+
+            const isVersion2 = backup.format === 'ventaband-backup' && backup.version === 2;
+            const writes = [];
+            let importedMessages = 0;
+
+            for (const item of backup.chats) {
+                const sourceChat = isVersion2 ? item.data : item;
+                if (!sourceChat || !Array.isArray(sourceChat.members) || !sourceChat.members.includes(user.uid)) {
+                    throw new Error("В копии найден чат, в котором нет текущего пользователя.");
+                }
+
+                const chatId = isVersion2 ? item.id : (item.id || sourceChat.id || doc(collection(db, "chats")).id);
+                if (typeof chatId !== 'string' || !chatId || chatId.includes('/')) {
+                    throw new Error("В копии найден некорректный ID чата.");
+                }
+
+                const chatData = restoreBackupValue(sourceChat);
+                delete chatData.messages;
+                writes.push({
+                    ref: doc(db, "chats", chatId),
+                    data: chatData
+                });
+
+                const messages = Array.isArray(item.messages) ? item.messages : [];
+                for (const entry of messages) {
+                    const messageData = restoreBackupValue(isVersion2 ? entry.data : entry);
+                    if (!messageData || typeof messageData !== 'object') continue;
+                    const messageId = isVersion2 ? entry.id : null;
+                    if (messageId && (typeof messageId !== 'string' || messageId.includes('/'))) {
+                        throw new Error("В копии найден некорректный ID сообщения.");
+                    }
+                    writes.push({
+                        ref: messageId
+                            ? doc(db, `chats/${chatId}/messages`, messageId)
+                            : doc(collection(db, `chats/${chatId}/messages`)),
+                        data: messageData
+                    });
+                    importedMessages++;
+                }
+            }
+
+            for (let offset = 0; offset < writes.length; offset += 400) {
+                const batch = writeBatch(db);
+                writes.slice(offset, offset + 400).forEach(write => batch.set(write.ref, write.data, { merge: true }));
+                await batch.commit();
+            }
+
+            alert(`Импорт завершён. Чатов: ${backup.chats.length}, сообщений: ${importedMessages}. Существующие данные сохранены.`);
+        } catch (error) {
+            console.error("Backup import failed:", error);
+            alert("Не удалось импортировать резервную копию: " + (error.message || error));
+        } finally {
+            e.target.value = '';
+        }
     });
 }
 
@@ -719,15 +912,16 @@ onAuthStateChanged(auth, async (u) => {
     if (u) {
         const d = await getDoc(doc(db, "users", u.uid));
         user = d.data();
+        showOnlineStatus = user?.showOnlineStatus !== false;
         if (el('auth-screen')) el('auth-screen').style.display = 'none';
         updateAvatarDisplay();
+        refreshSettingsControls();
         setupPresence();
         loadChats();
         listenForIncomingCallsRTDB();
         loadEmojiGrid('smileys');
         loadThemePicker();
         loadStickers();
-        requestBrowserNotifications();
     } else {
         user = null;
         if (el('auth-screen')) el('auth-screen').style.display = 'flex';
@@ -766,7 +960,7 @@ function showUploadProgress() {
         box-shadow: 0 10px 30px rgba(0,0,0,0.5);
     `;
     progressDiv.innerHTML = `
-        <div style="font-weight:600; margin-bottom:8px; font-size:13px;">📤 Загрузка видео...</div>
+        <div style="font-weight:600; margin-bottom:8px; font-size:13px;">📤 Загрузка файла...</div>
         <div style="width:100%; height:8px; background:var(--border); border-radius:4px; overflow:hidden;">
             <div id="progress-bar" style="width:0%; height:100%; background:#6366f1; transition:width 0.3s;"></div>
         </div>
@@ -801,8 +995,8 @@ if (el('file-input')) {
         const fileName = file.name;
         const fileSize = file.size;
 
-        if (fileSize > 200 * 1024 * 1024) {
-            alert('❌ Файл слишком большой (макс 200MB)');
+        if (fileSize > 100 * 1024 * 1024) {
+            alert('❌ Файл слишком большой (макс 100MB)');
             return;
         }
 
@@ -816,9 +1010,9 @@ if (el('file-input')) {
         try {
             let url;
             if (fileType.startsWith('video/')) {
-                url = await uploadVideoToCatbox(file);
+                url = await uploadFileToCloudinary(file);
             } else if (fileType.startsWith('image/')) {
-                url = await uploadImageToImgBB(file);
+                url = await uploadFileToCloudinary(file, 'image');
             } else {
                 alert('⚠️ Поддерживаются только видео и изображения');
                 return;
@@ -838,16 +1032,31 @@ if (el('file-input')) {
     });
 }
 
-async function uploadVideoToCatbox(file) {
-    return new Promise((resolve, reject) => {
-        if (file.size > 200 * 1024 * 1024) {
-            reject(new Error("Видео должно быть меньше 200MB"));
-            return;
-        }
+async function uploadFileToCloudinary(file, resourceType = 'video', { allowAudio = false } = {}) {
+    const cloudName = localStorage.getItem('cloudinaryCloudName')?.trim();
+    const uploadPreset = localStorage.getItem('cloudinaryUploadPreset')?.trim();
+    if (!cloudName || !uploadPreset) {
+        throw new Error("Сначала укажите Cloud name и unsigned upload preset в настройках.");
+    }
+    if (!/^[a-z0-9-]+$/i.test(cloudName) || !/^[a-z0-9_-]+$/i.test(uploadPreset)) {
+        throw new Error("Проверьте Cloud name и имя upload preset в настройках.");
+    }
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+    const isAudio = allowAudio && file.type.startsWith('audio/');
+    if ((resourceType === 'image' && !isImage) ||
+        (resourceType === 'video' && !isVideo && !isAudio) ||
+        !['image', 'video'].includes(resourceType)) {
+        throw new Error("Поддерживаются только фото, GIF, видео и голосовые сообщения.");
+    }
+    if (file.size > 100 * 1024 * 1024) {
+        throw new Error("Максимальный размер файла — 100 MB.");
+    }
 
+    return new Promise((resolve, reject) => {
         const formData = new FormData();
-        formData.append("reqtype", "fileupload");
-        formData.append("fileToUpload", file);
+        formData.append("file", file);
+        formData.append("upload_preset", uploadPreset);
 
         const xhr = new XMLHttpRequest();
 
@@ -859,59 +1068,26 @@ async function uploadVideoToCatbox(file) {
         });
 
         xhr.addEventListener('load', () => {
-            if (xhr.status === 200) {
-                const url = xhr.responseText.trim();
-                if (url.startsWith("http")) {
-                    resolve(url);
-                } else {
-                    reject(new Error("Ошибка Catbox: " + url));
-                }
-            } else {
-                reject(new Error("❌ Ошибка загрузки на Catbox"));
+            let response;
+            try {
+                response = JSON.parse(xhr.responseText);
+            } catch (error) {
+                reject(new Error("Cloudinary вернул некорректный ответ."));
+                return;
             }
+            if (xhr.status < 200 || xhr.status >= 300) {
+                reject(new Error(response.error?.message || "Не удалось загрузить файл в Cloudinary."));
+                return;
+            }
+            if (response.secure_url) resolve(response.secure_url);
+            else reject(new Error("Cloudinary не вернул ссылку на файл."));
         });
 
         xhr.addEventListener('error', () => {
-            reject(new Error("❌ Ошибка сети при загрузке видео"));
+            reject(new Error("Сетевая ошибка при загрузке файла в Cloudinary."));
         });
 
-        xhr.open("POST", "https://catbox.moe/user/api.php");
-        xhr.send(formData);
-    });
-}
-
-async function uploadImageToImgBB(file) {
-    const formData = new FormData();
-    formData.append("image", file);
-
-    return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-
-        xhr.upload.addEventListener('progress', (e) => {
-            if (e.lengthComputable) {
-                const percentComplete = (e.loaded / e.total) * 100;
-                updateUploadProgress(Math.round(percentComplete));
-            }
-        });
-
-        xhr.addEventListener('load', () => {
-            if (xhr.status === 200) {
-                const data = JSON.parse(xhr.responseText);
-                if (data.success) {
-                    resolve(data.data.url);
-                } else {
-                    reject(new Error("❌ Ошибка ImgBB"));
-                }
-            } else {
-                reject(new Error("❌ Ошибка загрузки на ImgBB"));
-            }
-        });
-
-        xhr.addEventListener('error', () => {
-            reject(new Error("❌ Ошибка сети при загрузке изображения"));
-        });
-
-        xhr.open("POST", `https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`);
+        xhr.open("POST", `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`);
         xhr.send(formData);
     });
 }
@@ -993,25 +1169,20 @@ window.uploadAvatarPhoto = async () => {
         if (uploadBtn) uploadBtn.disabled = true;
 
         try {
-            const formData = new FormData();
-            formData.append("image", file);
-            const response = await fetch(`https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`, { method: "POST", body: formData });
-            const data = await response.json();
-
-            if (data.success) {
-                const avatarUrl = data.data.url;
-                await updateDoc(doc(db, "users", user.uid), { avatarUrl: avatarUrl });
-                user.avatarUrl = avatarUrl;
-                updateAvatarDisplay();
-                alert("✅ Аватар обновлен!");
-            } else {
-                throw new Error("Ошибка загрузки");
-            }
+            if (!file.type.startsWith('image/')) throw new Error("Выберите изображение");
+            if (file.size > 10 * 1024 * 1024) throw new Error("Аватар должен быть меньше 10 MB.");
+            showUploadProgress();
+            const avatarUrl = await uploadFileToCloudinary(file, 'image');
+            await updateDoc(doc(db, "users", user.uid), { avatarUrl });
+            user.avatarUrl = avatarUrl;
+            updateAvatarDisplay();
+            alert("✅ Аватар обновлен!");
         } catch (err) {
-            alert("❌ Ошибка загрузки аватара");
+            alert("❌ Ошибка загрузки аватара: " + (err.message || err));
             console.error(err);
         } finally {
             if (uploadBtn) uploadBtn.disabled = false;
+            hideUploadProgress();
         }
     };
     input.click();
@@ -1076,6 +1247,8 @@ window.startDMWithId = async (userId) => {
 function loadChats() {
     const q = query(collection(db, "chats"), where("members", "array-contains", user.uid), orderBy("createdAt", "desc"));
     onSnapshot(q, (snap) => {
+        notificationChatData = snap.docs.map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }));
+        syncNotificationListeners();
         const list = el('ui-chats');
         if (!list) return;
         list.innerHTML = '';
@@ -1140,6 +1313,8 @@ function loadChats() {
         // fallback without orderBy (in case index missing)
         const qFallback = query(collection(db, "chats"), where("members", "array-contains", user.uid));
         onSnapshot(qFallback, (snap2) => {
+            notificationChatData = snap2.docs.map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }));
+            syncNotificationListeners();
             const list = el('ui-chats');
             if (!list) return;
             list.innerHTML = '';
@@ -1178,8 +1353,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
     el('btn-call').style.display = 'block';
     el('btn-voice-call').style.display = 'block';
     el('btn-mute-chat').style.display = 'inline-flex';
-    el('btn-mute-chat').innerHTML = mutedChats.includes(id)
-        ? '<i class="fa-solid fa-bell-slash"></i>' : '<i class="fa-solid fa-bell"></i>';
+    updateMuteChatButton();
     el('btn-group-settings').style.display = (chatData.type === 'group' || chatData.type === 'channel') ? 'block' : 'none';
     el('btn-pin').style.display = (chatData.type === 'group' || chatData.type === 'channel') ? 'block' : 'none';
     const canPost = chatData.type !== 'channel' || (chatData.admins || Object.keys(chatData.roles || {}).filter(uid => chatData.roles[uid] === 'admin')).includes(user.uid);
@@ -1190,6 +1364,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
     el('input-msg').placeholder = canPost ? 'Сообщение...' : 'Только администраторы могут отправлять сообщения';
     el('input-msg').value = localStorage.getItem(`draft_${id}`) || '';
     el('app').classList.add('show-chat');
+    syncMobileNavigation();
     cancelReply();
 
     newMessagesCount = 0;
@@ -1231,6 +1406,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
         const wasAtBottom = isScrolledToBottom;
 
         box.innerHTML = '';
+        deferredMedia.clear();
         let hasNewMessages = false;
 
          snap.forEach(mDoc => {
@@ -1247,8 +1423,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
             }
 
             let content = m.text || '';
-            if (m.type === "image") content = `<img src="${m.text}" style="max-width:100%; border-radius:15px; margin-top:5px; cursor:pointer;" onclick="window.open('${m.text}')">`;
-             if (m.type === "video") content = `<video src="${m.text}" controls style="max-width:100%; border-radius:15px; margin-top:5px; background:#000;"></video>`;
+            if (m.type === "image" || m.type === "video") content = '<div class="message-media-slot"></div>';
              if (m.type === "voice") content = `<div class="voice-message"><button class="voice-play" onclick="toggleVoicePlayback(this, '${m.text}')"><i class="fa-solid fa-play"></i></button><div class="voice-wave"><span></span><span></span><span></span><span></span><span></span><span></span></div><span class="voice-duration">--:--</span><audio preload="metadata" src="${m.text}"></audio></div>`;
 
             const safeText = (m.type ? 'Медиа' : (m.text || '').replace(/'/g, "\\'"));
@@ -1265,6 +1440,22 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
             msgDiv.id = `m-${mId}`;
              const viewsBadge = chatData.type === 'channel' ? `<span class="message-views"><i class="fa-solid fa-eye"></i> ${m.views || 0}</span>` : '';
              msgDiv.innerHTML = `<div class="msg-info">@${m.senderNick || 'user'} ${getBadge(m.senderVerified)} ${editedBadge} ${isMine ? statusBadge : ''} ${viewsBadge}</div><div class="bubble">${replyHtml}${content}${reactionsHtml}<div style="margin-top:6px; display:flex; gap:8px; align-items:center;">${actions}</div></div>`;
+            if (m.type === "image" || m.type === "video") {
+                const slot = msgDiv.querySelector('.message-media-slot');
+                const media = { url: m.text, type: m.type };
+                if (autoLoadMedia) {
+                    renderMessageMedia(slot, media);
+                } else {
+                    deferredMedia.set(mId, media);
+                    const loadButton = document.createElement('button');
+                    loadButton.type = 'button';
+                    loadButton.className = 'media-load-button';
+                    loadButton.dataset.messageId = mId;
+                    loadButton.textContent = m.type === 'image' ? 'Загрузить фото или GIF' : 'Загрузить видео';
+                    loadButton.addEventListener('click', () => window.loadDeferredMedia(loadButton));
+                    slot.appendChild(loadButton);
+                }
+            }
             
             let startX = 0;
              let longPressTimer;
@@ -1272,6 +1463,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
                  startX = e.touches[0].clientX;
                  longPressTimer = setTimeout(() => openMessageSheet(mId, m), 550);
              };
+
             msgDiv.ontouchmove = (e) => {
                  clearTimeout(longPressTimer);
                 let diff = e.touches[0].clientX - startX;
@@ -1301,18 +1493,33 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
             newMessagesCount++;
             showNewMessagesIndicator(newMessagesCount);
         }
-        if (snap.docChanges().some(change => change.type === 'added' && change.doc.data().senderId !== user.uid)) {
-            const latest = snap.docs[snap.docs.length - 1]?.data();
-            if (latest) notifyAboutMessage(latest, name);
-        }
     }, (err) => {
         console.error("unsubMsgs error:", err);
     });
 };
 
+function updateMuteChatButton() {
+    const button = el('btn-mute-chat');
+    if (!button || !activeChatId) return;
+    const isMuted = mutedChats.includes(activeChatId);
+    button.innerHTML = isMuted
+        ? '<i class="fa-solid fa-bell-slash"></i>'
+        : '<i class="fa-solid fa-bell"></i>';
+    button.title = isMuted ? 'Включить уведомления для чата' : 'Выключить уведомления для чата';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(isMuted));
+}
+
 window.closeChat = () => {
     el('app').classList.remove('show-chat');
+    syncMobileNavigation();
     if (unsubMsgs) unsubMsgs();
+    if (unsubStatus) unsubStatus();
+    if (unsubTyping) unsubTyping();
+    el('input-msg')?.blur();
+    unsubMsgs = null;
+    unsubStatus = null;
+    unsubTyping = null;
     activeChatId = null;
     activeChatMembers = [];
     activeChatData = null;
@@ -1399,7 +1606,7 @@ async function stopVoiceNote(cancel = false) {
         const blob = new Blob(voiceNoteChunks, { type: recorder.mimeType || 'audio/webm' });
         voiceNoteChunks = [];
         try {
-            const url = await uploadVoiceToCatbox(blob);
+            const url = await uploadVoiceToCloudinary(blob);
             await sendMediaMsg(url, 'voice');
         } catch (e) {
             alert('Не удалось загрузить голосовое сообщение');
@@ -1445,9 +1652,9 @@ if (el('voice-note-btn')) {
     });
 }
 
-async function uploadVoiceToCatbox(blob) {
+async function uploadVoiceToCloudinary(blob) {
     const file = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type });
-    return uploadVideoToCatbox(file);
+    return uploadFileToCloudinary(file, 'video', { allowAudio: true });
 }
 
 window.toggleVoicePlayback = (button, url) => {
@@ -1527,33 +1734,39 @@ async function setupLocalMedia() {
         localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
         el('local-video').srcObject = localStream;
     } catch (e) {
-        alert("❌ Нет доступа к камере/микрофону");
         throw e;
     }
 }
 
 window.startCall = async () => {
     if (!activeChatId) return;
-    currentCallRoom = activeChatId;
+    const roomId = activeChatId;
+    const members = [...activeChatMembers];
+    currentCallRoom = roomId;
+    currentCallMembers = members;
 
-    activeChatMembers.forEach(memberId => {
-        if (memberId !== user.uid) {
+    try {
+        await joinCallRoom(roomId);
+        await Promise.all(members.filter(memberId => memberId !== user.uid).map(memberId =>
             set(ref(rtdb, `ringing/${memberId}`), {
-                roomId: currentCallRoom,
+                roomId,
                 callerNick: user.nickname,
                 timestamp: Date.now()
-            });
-        }
-    });
-
-    await joinCallRoom(currentCallRoom);
+            })
+        ));
+    } catch (err) {
+        console.error("Video call error:", err);
+        await window.endCall();
+        alert("Не удалось начать видеозвонок: " + (err.message || err));
+    }
 };
 
 function listenForIncomingCallsRTDB() {
     onValue(ref(rtdb, `voice_ringing/${user.uid}`), (snap) => {
         const data = snap.val();
-        if (data && (Date.now() - data.timestamp < 30000)) {
+        if (!currentCallRoom && !pendingCallType && data && (Date.now() - data.timestamp < 30000)) {
             currentCallRoom = data.roomId;
+            pendingCallType = 'voice';
             el('caller-name').innerText = `☎️ @${data.callerNick} звонит...`;
             el('modal-incoming-call').style.display = 'flex';
         }
@@ -1561,8 +1774,9 @@ function listenForIncomingCallsRTDB() {
 
     onValue(ref(rtdb, `ringing/${user.uid}`), (snap) => {
         const data = snap.val();
-        if (data && (Date.now() - data.timestamp < 30000)) {
+        if (!currentCallRoom && !pendingCallType && data && (Date.now() - data.timestamp < 30000)) {
             currentCallRoom = data.roomId;
+            pendingCallType = 'video';
             el('caller-name').innerText = `📹 @${data.callerNick} приглашает в видео-звонок...`;
             el('modal-incoming-call').style.display = 'flex';
         }
@@ -1571,28 +1785,57 @@ function listenForIncomingCallsRTDB() {
 
 window.answerCall = async () => {
     el('modal-incoming-call').style.display = 'none';
+    const callType = pendingCallType;
+    const roomId = currentCallRoom;
+    pendingCallType = null;
+    if (!roomId || !['voice', 'video'].includes(callType)) return;
+
     try {
         await remove(ref(rtdb, `ringing/${user.uid}`));
         await remove(ref(rtdb, `voice_ringing/${user.uid}`));
-    } catch (e) {
-        console.error(e);
-    }
-    if (currentCallRoom) {
-        const chatDoc = await getDoc(doc(db, "chats", currentCallRoom));
-        if (chatDoc.exists()) {
-            await joinCallRoom(currentCallRoom);
+        const chatDoc = await getDoc(doc(db, "chats", roomId));
+        if (!chatDoc.exists()) throw new Error("Чат звонка не найден");
+
+        const chat = chatDoc.data();
+        if (!Array.isArray(chat.members) || !chat.members.includes(user.uid)) {
+            throw new Error("Вы не состоите в чате этого звонка");
         }
+
+        currentCallMembers = [...chat.members];
+        if (callType === 'voice') {
+            voiceCallActive = true;
+            voiceCallStartTime = Date.now();
+            voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            el('voice-call-screen').style.display = 'flex';
+            const otherId = chat.members.find(id => id !== user.uid);
+            el('voice-caller-name').innerText = '@' + (chat.type === 'dm' ? (chat.nicks?.[otherId] || 'Пользователь') : (chat.name || 'Группа'));
+            window.startVoiceCallTimer();
+            await setupVoiceCall(roomId, currentCallMembers);
+        } else {
+            await joinCallRoom(roomId);
+        }
+    } catch (err) {
+        console.error("Error answering call:", err);
+        if (callType === 'voice') {
+            await window.endVoiceCall();
+        } else {
+            await window.endCall();
+        }
+        alert("Не удалось подключиться к звонку: " + (err.message || err));
     }
 };
 
 window.rejectCall = async () => {
     el('modal-incoming-call').style.display = 'none';
+    pendingCallType = null;
     try {
         await remove(ref(rtdb, `ringing/${user.uid}`));
         await remove(ref(rtdb, `voice_ringing/${user.uid}`));
     } catch (e) {
         console.error(e);
     }
+    currentCallRoom = null;
+    currentCallMembers = [];
 };
 
 async function joinCallRoom(roomId) {
@@ -1601,22 +1844,24 @@ async function joinCallRoom(roomId) {
 
     const myPresenceRef = ref(rtdb, `calls/${roomId}/participants/${user.uid}`);
     await set(myPresenceRef, true);
-    onDisconnect(myPresenceRef).remove();
+    await onDisconnect(myPresenceRef).remove();
 
-    onChildAdded(ref(rtdb, `calls/${roomId}/participants`), (snap) => {
+    callListeners.forEach(unsubscribe => unsubscribe());
+    callListeners = [];
+    callListeners.push(onChildAdded(ref(rtdb, `calls/${roomId}/participants`), (snap) => {
         const peerUid = snap.key;
         if (peerUid !== user.uid) {
             const isInitiator = user.uid > peerUid;
             setupPeerConnection(peerUid, roomId, isInitiator);
         }
-    });
+    }));
 
-    onValue(ref(rtdb, `calls/${roomId}/participants`), (snap) => {
+    callListeners.push(onValue(ref(rtdb, `calls/${roomId}/participants`), (snap) => {
         const activeUsers = snap.val() || {};
         Object.keys(peers).forEach(peerUid => {
             if (!activeUsers[peerUid]) removePeer(peerUid);
         });
-    });
+    }));
 }
 
 async function setupPeerConnection(peerUid, roomId, isInitiator) {
@@ -1625,10 +1870,32 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
     try {
         const pc = new RTCPeerConnection(servers);
         peers[peerUid] = pc;
+        peerListeners[peerUid] = [];
 
         if (localStream && localStream.getTracks().length > 0) {
             localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
         }
+
+        const pendingCandidates = [];
+        let remoteDescriptionReady = false;
+        const addRemoteCandidate = async (candidate) => {
+            if (!remoteDescriptionReady) {
+                pendingCandidates.push(candidate);
+                return;
+            }
+            try {
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
+            } catch (err) {
+                console.error("Error adding ICE candidate:", err);
+            }
+        };
+        const applyRemoteDescription = async (description) => {
+            await pc.setRemoteDescription(new RTCSessionDescription(description));
+            remoteDescriptionReady = true;
+            while (pendingCandidates.length) {
+                await addRemoteCandidate(pendingCandidates.shift());
+            }
+        };
 
         pc.ontrack = (e) => {
             let vid = el(`vid-${peerUid}`);
@@ -1667,15 +1934,11 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
             console.error(`PeerConnection error for ${peerUid}:`, err);
         };
 
-        onChildAdded(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/candidates`), (snap) => {
-            if (snap.val() && pc && pc.signalingState !== "closed") {
-                try {
-                    pc.addIceCandidate(new RTCIceCandidate(snap.val()));
-                } catch (err) {
-                    console.error("Error adding ICE candidate:", err);
-                }
+        peerListeners[peerUid].push(onChildAdded(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/candidates`), (snap) => {
+            if (snap.val() && pc.signalingState !== "closed") {
+                addRemoteCandidate(snap.val());
             }
-        });
+        }));
 
         if (isInitiator) {
             try {
@@ -1683,26 +1946,26 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
                 await pc.setLocalDescription(offer);
                 await set(ref(rtdb, `calls/${roomId}/signals/${user.uid}_${peerUid}/offer`), offer);
 
-                onValue(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/answer`), async (snap) => {
+                peerListeners[peerUid].push(onValue(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/answer`), async (snap) => {
                     const answer = snap.val();
                     if (answer && pc.signalingState === "have-local-offer") {
                         try {
-                            await pc.setRemoteDescription(new RTCSessionDescription(answer));
+                            await applyRemoteDescription(answer);
                         } catch (err) {
                             console.error("Error setting remote description:", err);
                         }
                     }
-                });
+                }));
             } catch (err) {
                 console.error("Error creating video offer:", err);
                 removePeer(peerUid);
             }
         } else {
-            onValue(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/offer`), async (snap) => {
+            peerListeners[peerUid].push(onValue(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}/offer`), async (snap) => {
                 const offer = snap.val();
                 if (offer && pc.signalingState === "stable") {
                     try {
-                        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+                        await applyRemoteDescription(offer);
                         const answer = await pc.createAnswer();
                         await pc.setLocalDescription(answer);
                         await set(ref(rtdb, `calls/${roomId}/signals/${user.uid}_${peerUid}/answer`), answer);
@@ -1710,7 +1973,7 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
                         console.error("Error creating video answer:", err);
                     }
                 }
-            });
+            }));
         }
     } catch (err) {
         console.error("Error setting up peer connection:", err);
@@ -1719,6 +1982,8 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
 }
 
 function removePeer(peerUid) {
+    (peerListeners[peerUid] || []).forEach(unsubscribe => unsubscribe());
+    delete peerListeners[peerUid];
     try {
         if (peers[peerUid]) {
             const pc = peers[peerUid];
@@ -1742,24 +2007,34 @@ function removePeer(peerUid) {
 
 window.endCall = async () => {
     el('call-screen').style.display = 'none';
+    const roomId = currentCallRoom;
+    callListeners.forEach(unsubscribe => unsubscribe());
+    callListeners = [];
+    const peerIds = Array.from(new Set([
+        ...Object.keys(peers),
+        ...currentCallMembers.filter(memberId => memberId !== user.uid)
+    ]));
 
-    if (currentCallRoom) {
+    if (roomId) {
         try {
-            await remove(ref(rtdb, `calls/${currentCallRoom}/participants/${user.uid}`));
+            await remove(ref(rtdb, `calls/${roomId}/participants/${user.uid}`));
         } catch (err) {
             console.error("Error removing participant:", err);
         }
 
-        Object.keys(peers).forEach(peerUid => {
+        for (const peerUid of peerIds) {
             try {
-                remove(ref(rtdb, `calls/${currentCallRoom}/signals/${user.uid}_${peerUid}`));
+                await Promise.all([
+                    remove(ref(rtdb, `calls/${roomId}/signals/${user.uid}_${peerUid}`)),
+                    remove(ref(rtdb, `calls/${roomId}/signals/${peerUid}_${user.uid}`))
+                ]);
             } catch (err) {
                 console.error("Error removing signals:", err);
             }
-        });
+        }
     }
 
-    Object.keys(peers).forEach(peerUid => {
+    peerIds.forEach(peerUid => {
         try {
             removePeer(peerUid);
         } catch (err) {
@@ -1777,9 +2052,17 @@ window.endCall = async () => {
         });
         localStream = null;
     }
+    if (el('local-video')) el('local-video').srcObject = null;
 
     isRecording = false;
+    if (remoteAudio) remoteAudio.srcObject = null;
+    await Promise.all(currentCallMembers.filter(memberId => memberId !== user.uid).map(memberId =>
+        remove(ref(rtdb, `ringing/${memberId}`)).catch(err => {
+            console.error("Error removing outgoing ringing:", err);
+        })
+    ));
     currentCallRoom = null;
+    currentCallMembers = [];
     try {
         await remove(ref(rtdb, `ringing/${user.uid}`));
     } catch (err) {
@@ -1790,37 +2073,40 @@ window.endCall = async () => {
 // === VOICE CALL ===
 window.startVoiceCall = async () => {
     if (!activeChatId) return;
-    voiceCallActive = true;
-    voiceCallStartTime = Date.now();
-
+    const roomId = activeChatId;
+    const members = [...activeChatMembers];
+    const chatData = activeChatData;
+    currentCallRoom = roomId;
+    currentCallMembers = members;
     try {
         voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        voiceCallActive = true;
+        voiceCallStartTime = Date.now();
         el('voice-call-screen').style.display = 'flex';
 
-        const chatDoc = await getDoc(doc(db, "chats", activeChatId));
-        const chatName = chatDoc.data().type === 'dm'
-            ? chatDoc.data().nicks[activeChatMembers.find(id => id !== user.uid)]
-            : chatDoc.data().name;
+        const chat = chatData || (await getDoc(doc(db, "chats", roomId))).data();
+        if (!chat) throw new Error("Чат не найден");
+        const otherId = members.find(id => id !== user.uid);
+        if (!chat) throw new Error("Чат не найден");
+        const chatName = chat.type === 'dm' ? (chat.nicks?.[otherId] || 'Пользователь') : (chat.name || 'Группа');
 
         el('voice-caller-name').innerText = '@' + chatName;
 
-        activeChatMembers.forEach(memberId => {
-            if (memberId !== user.uid) {
-                set(ref(rtdb, `voice_ringing/${memberId}`), {
-                    roomId: activeChatId,
+        await Promise.all(members.filter(memberId => memberId !== user.uid).map(memberId =>
+            set(ref(rtdb, `voice_ringing/${memberId}`), {
+                    roomId,
                     callerNick: user.nickname,
                     timestamp: Date.now(),
                     type: 'voice'
-                });
-            }
-        });
+                })
+        ));
 
         window.startVoiceCallTimer();
-        await setupVoiceCall();
+        await setupVoiceCall(roomId, members);
     } catch (e) {
         console.error("Voice call error:", e);
-        alert("❌ Нет доступа к микрофону");
-        voiceCallActive = false;
+        await window.endVoiceCall();
+        alert("Не удалось начать голосовой звонок: " + (e.message || e));
     }
 };
 
@@ -1834,10 +2120,10 @@ window.startVoiceCallTimer = () => {
     }, 1000);
 };
 
-async function setupVoiceCall() {
-    const roomId = activeChatId;
+async function setupVoiceCall(roomId = currentCallRoom, members = currentCallMembers) {
+    if (!roomId) return;
 
-    activeChatMembers.forEach(memberId => {
+    members.forEach(memberId => {
         if (memberId !== user.uid) {
             const isInitiator = user.uid > memberId;
             setupVoicePeerConnection(memberId, roomId, isInitiator);
@@ -1851,10 +2137,32 @@ async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
     try {
         const pc = new RTCPeerConnection(servers);
         peers[peerId] = pc;
+        peerListeners[peerId] = [];
 
         if (voiceStream && voiceStream.getTracks().length > 0) {
             voiceStream.getTracks().forEach(t => pc.addTrack(t, voiceStream));
         }
+
+        const pendingCandidates = [];
+        let remoteDescriptionReady = false;
+        const addRemoteCandidate = async (candidate) => {
+            if (!remoteDescriptionReady) {
+                pendingCandidates.push(candidate);
+                return;
+            }
+            try {
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
+            } catch (err) {
+                console.error("Error adding voice ICE candidate:", err);
+            }
+        };
+        const applyRemoteDescription = async (description) => {
+            await pc.setRemoteDescription(new RTCSessionDescription(description));
+            remoteDescriptionReady = true;
+            while (pendingCandidates.length) {
+                await addRemoteCandidate(pendingCandidates.shift());
+            }
+        };
 
         pc.onicecandidate = (e) => {
             if (e.candidate) {
@@ -1866,15 +2174,11 @@ async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
             console.error(`Voice PeerConnection error for ${peerId}:`, err);
         };
 
-        onChildAdded(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/candidates`), (snap) => {
-            if (snap.val() && pc && pc.signalingState !== "closed") {
-                try {
-                    pc.addIceCandidate(new RTCIceCandidate(snap.val()));
-                } catch (err) {
-                    console.error("Error adding voice ICE candidate:", err);
-                }
+        peerListeners[peerId].push(onChildAdded(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/candidates`), (snap) => {
+            if (snap.val() && pc.signalingState !== "closed") {
+                addRemoteCandidate(snap.val());
             }
-        });
+        }));
 
         pc.ontrack = (e) => {
             // for voice calls, attach audio to remoteAudio element
@@ -1893,26 +2197,26 @@ async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
                 await pc.setLocalDescription(offer);
                 await set(ref(rtdb, `voice_signals/${roomId}/${user.uid}_${peerId}/offer`), offer);
 
-                onValue(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/answer`), async (snap) => {
+                peerListeners[peerId].push(onValue(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/answer`), async (snap) => {
                     const answer = snap.val();
                     if (answer && pc.signalingState === "have-local-offer") {
                         try {
-                            await pc.setRemoteDescription(new RTCSessionDescription(answer));
+                            await applyRemoteDescription(answer);
                         } catch (err) {
                             console.error("Error setting voice remote description:", err);
                         }
                     }
-                });
+                }));
             } catch (err) {
                 console.error("Error creating voice offer:", err);
                 removePeer(peerId);
             }
         } else {
-            onValue(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/offer`), async (snap) => {
+            peerListeners[peerId].push(onValue(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}/offer`), async (snap) => {
                 const offer = snap.val();
                 if (offer && pc.signalingState === "stable") {
                     try {
-                        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+                        await applyRemoteDescription(offer);
                         const answer = await pc.createAnswer();
                         await pc.setLocalDescription(answer);
                         await set(ref(rtdb, `voice_signals/${roomId}/${user.uid}_${peerId}/answer`), answer);
@@ -1920,7 +2224,7 @@ async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
                         console.error("Error creating voice answer:", err);
                     }
                 }
-            });
+            }));
         }
     } catch (err) {
         console.error("Error setting up voice peer connection:", err);
@@ -1943,11 +2247,12 @@ window.toggleVoiceMic = () => {
 
 window.toggleSpeaker = () => {
     const btn = el('voice-btn-speaker');
-    const isOn = btn.style.background === 'rgb(51, 65, 85)';
-    btn.style.background = isOn ? '#ef4444' : '#334155';
-    btn.innerHTML = isOn
-        ? '<i class="fa-solid fa-volume-xmark"></i>'
-        : '<i class="fa-solid fa-volume-high"></i>';
+    const isMuted = remoteAudio?.muted || false;
+    if (remoteAudio) remoteAudio.muted = !isMuted;
+    btn.style.background = isMuted ? '#334155' : '#ef4444';
+    btn.innerHTML = isMuted
+        ? '<i class="fa-solid fa-volume-high"></i>'
+        : '<i class="fa-solid fa-volume-xmark"></i>';
 };
 
 window.endVoiceCall = async () => {
@@ -1958,8 +2263,14 @@ window.endVoiceCall = async () => {
     }
 
     el('voice-call-screen').style.display = 'none';
+    if (remoteAudio) remoteAudio.srcObject = null;
 
-    Object.keys(peers).forEach(peerId => {
+    const roomId = currentCallRoom;
+    const peerIds = Array.from(new Set([
+        ...Object.keys(peers),
+        ...currentCallMembers.filter(memberId => memberId !== user.uid)
+    ]));
+    peerIds.forEach(peerId => {
         try {
             removePeer(peerId);
         } catch (err) {
@@ -1978,23 +2289,31 @@ window.endVoiceCall = async () => {
         voiceStream = null;
     }
 
-    if (activeChatId) {
-        try {
-            await remove(ref(rtdb, `voice_signals/${activeChatId}`));
-        } catch (err) {
-            console.error("Error removing voice signals:", err);
+    if (roomId) {
+        for (const peerId of peerIds) {
+            try {
+                await Promise.all([
+                    remove(ref(rtdb, `voice_signals/${roomId}/${user.uid}_${peerId}`)),
+                    remove(ref(rtdb, `voice_signals/${roomId}/${peerId}_${user.uid}`))
+                ]);
+            } catch (err) {
+                console.error("Error removing voice signals:", err);
+            }
         }
     }
 
-    activeChatMembers.forEach(memberId => {
-        if (memberId !== user.uid) {
-            try {
-                remove(ref(rtdb, `voice_ringing/${memberId}`));
-            } catch (err) {
-                console.error("Error removing voice ringing:", err);
-            }
-        }
-    });
+    await Promise.all(currentCallMembers.filter(memberId => memberId !== user.uid).map(memberId =>
+        remove(ref(rtdb, `voice_ringing/${memberId}`)).catch(err => {
+            console.error("Error removing voice ringing:", err);
+        })
+    ));
+    try {
+        await remove(ref(rtdb, `voice_ringing/${user.uid}`));
+    } catch (err) {
+        console.error("Error removing own voice ringing:", err);
+    }
+    currentCallRoom = null;
+    currentCallMembers = [];
 };
 
 // === SCREEN SHARE ===
@@ -2254,9 +2573,7 @@ window.toggleMuteChat = () => {
         ? mutedChats.filter(id => id !== activeChatId)
         : [...mutedChats, activeChatId];
     localStorage.setItem('mutedChats', JSON.stringify(mutedChats));
-    el('btn-mute-chat').innerHTML = mutedChats.includes(activeChatId)
-        ? '<i class="fa-solid fa-bell-slash"></i>' : '<i class="fa-solid fa-bell"></i>';
-    alert(mutedChats.includes(activeChatId) ? 'Звук чата выключен' : 'Звук чата включён');
+    updateMuteChatButton();
 };
 
 window.confirmAddMember = async () => {
@@ -2350,22 +2667,18 @@ window.uploadGroupAvatar = async () => {
         if (!file || !activeGroupId) return;
 
         try {
-            const formData = new FormData();
-            formData.append("image", file);
-            const response = await fetch(`https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`,
-                { method: "POST", body: formData });
-            const data = await response.json();
-
-            if (data.success) {
-                await updateDoc(doc(db, "chats", activeGroupId), {
-                    groupAvatarUrl: data.data.url
-                });
-                el('group-avatar').innerHTML = `<img src="${data.data.url}" style="width:100%; height:100%; border-radius:12px; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-                alert('✅ Аватар обновлен!');
-            }
+            if (!file.type.startsWith('image/')) throw new Error("Выберите изображение");
+            if (file.size > 10 * 1024 * 1024) throw new Error("Аватар группы должен быть меньше 10 MB.");
+            showUploadProgress();
+            const avatarUrl = await uploadFileToCloudinary(file, 'image');
+            await updateDoc(doc(db, "chats", activeGroupId), { groupAvatarUrl: avatarUrl });
+            el('group-avatar').innerHTML = `<img src="${avatarUrl}" style="width:100%; height:100%; border-radius:12px; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
+            alert('✅ Аватар обновлен!');
         } catch (err) {
             console.error(err);
-            alert('❌ Ошибка загрузки');
+            alert('❌ Ошибка загрузки аватара: ' + (err.message || err));
+        } finally {
+            hideUploadProgress();
         }
     };
     input.click();
@@ -2426,38 +2739,168 @@ window.insertEmoji = (emoji) => {
 };
 
 // === SETTINGS ===
-window.toggleDarkMode = () => {
-    isDarkMode = !isDarkMode;
-    localStorage.setItem('darkMode', isDarkMode);
-    applyTheme();
-    const toggle = document.querySelector('#theme-toggle');
-    if (toggle) toggle.style.opacity = isDarkMode ? '1' : '0.5';
-};
+function refreshSettingsControls() {
+    const controls = {
+        darkMode: el('dark-mode-setting'),
+        notifications: el('notifications-setting'),
+        autoLoadMedia: el('auto-load-media-setting'),
+        onlineVisibility: el('online-visibility-setting'),
+        messageSize: el('message-size-setting'),
+        cloudName: el('cloudinary-cloud-name'),
+        uploadPreset: el('cloudinary-upload-preset'),
+        cloudStatus: el('cloudinary-config-state'),
+        settingsAvatar: el('settings-avatar'),
+        settingsNick: el('settings-nick')
+    };
 
-window.toggleNotifications = () => {
-    const enabled = localStorage.getItem('notifications') !== 'false';
-    localStorage.setItem('notifications', !enabled);
-    const toggle = el('notif-toggle');
-    if (toggle) toggle.style.opacity = enabled ? '0.5' : '1';
-};
-
-window.clearCache = () => {
-    if (confirm('🗑️ Очистить весь кэш?')) {
-        localStorage.clear();
-        alert('✅ Кэш очищен!');
+    if (controls.darkMode) controls.darkMode.checked = selectedTheme ? selectedTheme !== 'light-mode' : isDarkMode;
+    if (controls.notifications) controls.notifications.checked = localStorage.getItem('notifications') === 'true';
+    if (controls.autoLoadMedia) controls.autoLoadMedia.checked = autoLoadMedia;
+    if (controls.onlineVisibility) controls.onlineVisibility.checked = showOnlineStatus;
+    if (controls.messageSize) {
+        controls.messageSize.value = localStorage.getItem('messageTextSize') || '14px';
+        document.documentElement.style.setProperty('--message-font-size', controls.messageSize.value);
     }
+    if (controls.cloudName) controls.cloudName.value = localStorage.getItem('cloudinaryCloudName') || '';
+    if (controls.uploadPreset) controls.uploadPreset.value = localStorage.getItem('cloudinaryUploadPreset') || '';
+    if (controls.cloudStatus) {
+        controls.cloudStatus.textContent = localStorage.getItem('cloudinaryCloudName') && localStorage.getItem('cloudinaryUploadPreset')
+            ? 'Cloudinary настроен на этом устройстве.'
+            : 'Сначала создай unsigned preset в Cloudinary и заполни оба поля.';
+    }
+    if (controls.settingsAvatar && user) controls.settingsAvatar.innerHTML = getAvatarHtml(user);
+    if (controls.settingsNick && user) controls.settingsNick.innerText = '@' + (user.nickname || 'user');
+}
+
+window.openSettings = () => {
+    refreshSettingsControls();
+    openModal('modal-settings');
+};
+
+window.toggleDarkMode = () => {
+    const currentlyDark = selectedTheme ? selectedTheme !== 'light-mode' : isDarkMode;
+    isDarkMode = !currentlyDark;
+    selectedTheme = '';
+    localStorage.setItem('darkMode', isDarkMode);
+    localStorage.removeItem('selectedTheme');
+    applyTheme();
+    refreshSettingsControls();
+};
+
+window.saveMessageTextSize = (value) => {
+    if (!['13px', '14px', '17px'].includes(value)) return;
+    localStorage.setItem('messageTextSize', value);
+    document.documentElement.style.setProperty('--message-font-size', value);
+};
+
+window.toggleNotifications = async (enabled) => {
+    if (enabled && !await requestBrowserNotifications()) {
+        const checkbox = el('notifications-setting');
+        if (checkbox) checkbox.checked = false;
+        alert("Разреши уведомления в настройках браузера, чтобы включить их здесь.");
+        return;
+    }
+
+    localStorage.setItem('notifications', String(enabled));
+    const checkbox = el('notifications-setting');
+    if (checkbox) checkbox.checked = enabled;
+    syncNotificationListeners();
+};
+
+window.toggleAutoLoadMedia = (enabled) => {
+    autoLoadMedia = Boolean(enabled);
+    localStorage.setItem('autoLoadMedia', String(autoLoadMedia));
+    if (autoLoadMedia) {
+        document.querySelectorAll('.media-load-button').forEach(button => loadDeferredMedia(button));
+    }
+};
+
+window.toggleOnlineVisibility = async (enabled) => {
+    const previousValue = showOnlineStatus;
+    showOnlineStatus = Boolean(enabled);
+    if (user?.uid) {
+        try {
+            await updateDoc(doc(db, "users", user.uid), { showOnlineStatus });
+            user.showOnlineStatus = showOnlineStatus;
+            await setOnlineStatus(!document.hidden);
+        } catch (error) {
+            showOnlineStatus = previousValue;
+            console.error("Could not update online visibility:", error);
+            alert("Не удалось сохранить настройку приватности.");
+        }
+    }
+    refreshSettingsControls();
+};
+
+window.saveCloudinarySettings = () => {
+    const cloudName = el('cloudinary-cloud-name')?.value.trim() || '';
+    const uploadPreset = el('cloudinary-upload-preset')?.value.trim() || '';
+    if (!cloudName || !uploadPreset || !/^[a-z0-9-]+$/i.test(cloudName) || !/^[a-z0-9_-]+$/i.test(uploadPreset)) {
+        alert("Укажи корректные Cloud name и имя unsigned upload preset.");
+        return;
+    }
+
+    localStorage.setItem('cloudinaryCloudName', cloudName);
+    localStorage.setItem('cloudinaryUploadPreset', uploadPreset);
+    refreshSettingsControls();
+    alert("Настройки Cloudinary сохранены на этом устройстве.");
+};
+
+window.openBlockedUsers = async () => {
+    const list = el('blocked-users-list');
+    if (!list) return;
+    list.innerHTML = '';
+    openModal('modal-blocked-users');
+
+    if (!blockedUsers.length) {
+        list.textContent = 'Заблокированных пользователей пока нет.';
+        return;
+    }
+
+    for (const uid of blockedUsers) {
+        const row = document.createElement('div');
+        row.className = 'blocked-user-row';
+        const name = document.createElement('span');
+        name.textContent = 'Загрузка профиля...';
+        const unblockButton = document.createElement('button');
+        unblockButton.className = 'text-btn';
+        unblockButton.type = 'button';
+        unblockButton.textContent = 'Разблокировать';
+        unblockButton.addEventListener('click', () => {
+            blockedUsers = blockedUsers.filter(blockedId => blockedId !== uid);
+            localStorage.setItem('blockedUsers', JSON.stringify(blockedUsers));
+            row.remove();
+            if (!blockedUsers.length) list.textContent = 'Заблокированных пользователей пока нет.';
+        });
+        row.append(name, unblockButton);
+        list.appendChild(row);
+
+        try {
+            const userDoc = await getDoc(doc(db, "users", uid));
+            name.textContent = userDoc.exists() ? '@' + (userDoc.data().nickname || 'user') : 'Пользователь не найден';
+        } catch (error) {
+            name.textContent = 'Не удалось загрузить профиль';
+            console.error("Could not load blocked user:", error);
+        }
+    }
+};
+
+window.clearDrafts = () => {
+    if (!confirm('Удалить все сохранённые черновики сообщений? Остальные настройки останутся.')) return;
+    const draftKeys = Object.keys(localStorage).filter(key => key.startsWith('draft_'));
+    draftKeys.forEach(key => localStorage.removeItem(key));
+    const input = el('input-msg');
+    if (input) input.value = '';
+    alert(`Удалено черновиков: ${draftKeys.length}.`);
 };
 
 // === INITIALIZE ===
 document.addEventListener('DOMContentLoaded', () => {
     applyTheme();
-    const themeToggle = document.querySelector('#theme-toggle');
-    if (themeToggle) themeToggle.style.opacity = isDarkMode ? '1' : '0.5';
-    const notifToggle = el('notif-toggle');
-    if (notifToggle) notifToggle.style.opacity = localStorage.getItem('notifications') !== 'false' ? '1' : '0.5';
     loadEmojiGrid('smileys');
     loadThemePicker();
     loadStickers();
+    refreshSettingsControls();
 
     const contactsModal = el('modal-contacts');
     if (contactsModal) {
@@ -2580,34 +3023,32 @@ window.debugChats = async () => {
 };
 
 // Mobile UI helpers
+function syncMobileNavigation() {
+  const appContainer = el('app');
+  if (!appContainer) return;
+  const isMobile = window.innerWidth <= 900;
+  const chatIsOpen = isMobile && appContainer.classList.contains('show-chat');
+  const panel = el('mobile-panel');
+  const backBtn = el('btn-back');
+  if (panel) panel.style.display = isMobile && !chatIsOpen ? 'flex' : 'none';
+  if (backBtn) backBtn.style.display = chatIsOpen ? 'inline-flex' : 'none';
+}
+
 window.ensureMobileUI = () => {
   const appContainer = document.querySelector('.app-container');
   if (!appContainer) return;
   if (window.innerWidth <= 900) {
     appContainer.classList.remove('show-chat'); // show list by default on mobile
-    // show mobile bottom panel
-    const panel = el('mobile-panel');
-    if (panel) panel.style.display = 'flex';
-    // show back button only when a chat is open
-    const backBtn = el('btn-back');
-    if (backBtn) backBtn.style.display = appContainer.classList.contains('show-chat') ? 'block' : 'none';
-  } else {
-    const panel = el('mobile-panel');
-    if (panel) panel.style.display = 'none';
-    const backBtn = el('btn-back');
-    if (backBtn) backBtn.style.display = 'none';
   }
+  syncMobileNavigation();
 };
 
 // Back button handler
 const backBtn = el('btn-back');
 if (backBtn) {
-  backBtn.onclick = () => {
-    document.querySelector('.app-container')?.classList.remove('show-chat');
-    const su = el('search-user');
-    if (su) su.focus();
-  };
+  backBtn.onclick = () => closeChat();
 }
+window.addEventListener('resize', syncMobileNavigation);
 
 let mobileGestureStartX = 0;
 if (el('chat-area')) {
@@ -2620,13 +3061,22 @@ if (el('chat-area')) {
     }, { passive: true });
 }
 
+function updateMobileViewportHeight() {
+    const height = window.visualViewport?.height || window.innerHeight;
+    document.documentElement.style.setProperty('--mobile-viewport-height', `${Math.round(height)}px`);
+}
+
 if (window.visualViewport) {
+    updateMobileViewportHeight();
     window.visualViewport.addEventListener('resize', () => {
+        updateMobileViewportHeight();
         if (document.activeElement === el('input-msg')) {
             requestAnimationFrame(() => scrollToBottom());
         }
     });
+    window.visualViewport.addEventListener('scroll', updateMobileViewportHeight);
 }
+window.addEventListener('resize', updateMobileViewportHeight);
 
 // Wrap loadChats to show hint if no chats in UI
 (function() {
