@@ -6,7 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0f172a" />
-    <title>VentaBand | Pro</title>
+    <title>Papa Send</title>
     <link rel="manifest" href="manifest.json" />
     <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/5968/5968756.png" />
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet" />
@@ -20,7 +20,7 @@
     <!-- AUTH SCREEN -->
     <div id="auth-screen" class="modal-overlay" style="display:flex;">
         <div class="modal-box">
-            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">VentaBand Pro</h2>
+            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">Papa Send</h2>
             <input type="text" id="reg-nick" class="auth-input" placeholder="Никнейм (только буквы/цифры)" style="display:none" />
             <input type="email" id="auth-email" class="auth-input" placeholder="Email" />
             <input type="password" id="auth-pass" class="auth-input" placeholder="Пароль" />
@@ -55,41 +55,29 @@
     </div>
 
     <!-- USER PROFILE MODAL (someone else) -->
-    <div id="modal-user-profile" class="modal-overlay">
-        <div class="modal-box" style="max-width: 400px;">
-            <button class="close-modal" onclick="closeAllModals()" style="position:absolute; top:10px; right:10px; background:none; border:none; color:var(--text-main); font-size:20px; cursor:pointer;">
+    <div id="modal-user-profile" class="modal-overlay profile-overlay">
+        <div class="modal-box user-profile-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-user-nick">
+            <button class="profile-close-btn" type="button" onclick="closeAllModals()" aria-label="Закрыть профиль">
                 <i class="fa-solid fa-xmark"></i>
             </button>
             <div id="user-profile-content" class="user-profile-card">
                 <div class="user-avatar-large" id="user-avatar-large">👤</div>
-                <h2 id="profile-user-nick" style="margin:10px 0; font-size:18px;">@Nick</h2>
+                <h2 id="profile-user-nick">@Nick</h2>
                 <div class="user-status" id="profile-user-status">
                     <div class="status-dot dot-offline"></div>
                     <span id="profile-status-text">Не в сети</span>
                 </div>
-                 <p id="profile-user-bio" class="user-bio"></p>
-                <div class="user-stats" style="display:flex; gap:12px; justify-content:center; margin-top:12px;">
-                    <div class="stat-item" style="text-align:center;">
-                        <i class="fa-solid fa-message"></i>
-                        <div><span id="profile-msg-count">0</span></div>
-                        <small>Сообщений</small>
-                    </div>
-                    <div class="stat-item" style="text-align:center;">
-                        <i class="fa-solid fa-phone"></i>
-                        <div><span id="profile-call-count">0</span></div>
-                        <small>Звонков</small>
-                    </div>
-                </div>
-                <div style="display:flex; gap:8px; justify-content:center; margin-top:12px;">
-                    <button class="primary-btn" id="profile-start-chat" onclick="startDMWithNick()">
+                <p id="profile-user-bio" class="user-bio"></p>
+                <div class="profile-actions">
+                    <button class="primary-btn" id="profile-start-chat" type="button" onclick="startDMWithNick()">
                         <i class="fa-solid fa-comment"></i> Написать
                     </button>
-                    <button class="primary-btn" id="profile-start-call" onclick="startCallWithNick()">
+                    <button class="primary-btn" id="profile-start-call" type="button" onclick="startCallWithNick()">
                         <i class="fa-solid fa-phone"></i> Позвонить
                     </button>
-                     <button class="primary-btn danger-outline" id="profile-block-user" onclick="toggleBlockSelectedUser()">
-                         <i class="fa-solid fa-ban"></i> Заблокировать
-                     </button>
+                    <button class="primary-btn danger-outline" id="profile-block-user" type="button" onclick="toggleBlockSelectedUser()">
+                        <i class="fa-solid fa-ban"></i> Заблокировать
+                    </button>
                 </div>
             </div>
         </div>
@@ -309,15 +297,21 @@
     </div>
 
     <!-- CONTACTS MODAL (new) -->
-    <div id="modal-contacts" class="modal-overlay">
-        <div class="modal-box" style="max-width:540px;">
-            <h3>Контакты</h3>
-            <div style="display:flex; gap:8px; margin-bottom:10px;">
-                <input id="contacts-search" class="auth-input" placeholder="Поиск контактов..." />
-                <button class="primary-btn" onclick="loadContacts()">Обновить</button>
+    <div id="modal-contacts" class="modal-overlay contacts-overlay">
+        <div class="modal-box contacts-dialog" role="dialog" aria-modal="true" aria-labelledby="contacts-title">
+            <header class="contacts-header">
+                <h3 id="contacts-title">Контакты</h3>
+                <button class="profile-close-btn" type="button" onclick="closeAllModals()" aria-label="Закрыть контакты">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </header>
+            <div class="contacts-search-row">
+                <input id="contacts-search" class="auth-input" placeholder="Поиск по нику..." aria-label="Поиск контактов" />
+                <button class="primary-btn" type="button" onclick="loadContacts()" title="Обновить контакты" aria-label="Обновить контакты">
+                    <i class="fa-solid fa-rotate"></i>
+                </button>
             </div>
-            <div id="contacts-list" style="max-height:360px; overflow:auto;"></div>
-            <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Закрыть</button>
+            <div id="contacts-list" class="contacts-list"></div>
         </div>
     </div>
 
@@ -422,13 +416,19 @@
             <div class="sidebar-header">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:8px;">
                     <h2 style="font-size:19px;">VentaBand</h2>
-                    <div style="display:flex; gap:10px; align-items:center;">
-                        <i class="fa-solid fa-users" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-group')" title="Создать группу"></i>
-                        <i class="fa-solid fa-bullhorn" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-channel')" title="Создать канал"></i>
-                        <i class="fa-solid fa-address-book" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-contacts')" title="Контакты"></i>
-                        <i class="fa-solid fa-magnifying-glass" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openModal('modal-search')" title="Поиск"></i>
-                        <!-- Настройки прямо в хедере (ПК) -->
-                        <i class="fa-solid fa-sliders-h" style="cursor:pointer; color:var(--primary); font-size:18px;" onclick="openSettings()" title="Настройки"></i>
+                    <div class="sidebar-header-actions">
+                        <details class="compact-menu sidebar-compact-menu">
+                            <summary class="header-icon-btn" aria-label="Дополнительные действия" title="Дополнительные действия">
+                                <i class="fa-solid fa-ellipsis"></i>
+                            </summary>
+                            <div class="compact-menu-panel">
+                                <button class="compact-menu-item" type="button" onclick="openModal('modal-group')"><i class="fa-solid fa-users"></i> Создать группу</button>
+                                <button class="compact-menu-item" type="button" onclick="openModal('modal-channel')"><i class="fa-solid fa-bullhorn"></i> Создать канал</button>
+                                <button class="compact-menu-item" type="button" onclick="openModal('modal-contacts')"><i class="fa-solid fa-address-book"></i> Контакты</button>
+                                <button class="compact-menu-item" type="button" onclick="openModal('modal-search')"><i class="fa-solid fa-magnifying-glass"></i> Поиск</button>
+                                <button class="compact-menu-item" type="button" onclick="openSettings()"><i class="fa-solid fa-sliders"></i> Настройки</button>
+                            </div>
+                        </details>
                         <div id="my-avatar" class="avatar" style="width:35px; height:35px; font-size:16px; cursor:pointer;" onclick="openProfile()">👤</div>
                     </div>
                 </div>
@@ -442,7 +442,9 @@
 
         <main class="chat-area" id="chat-area">
             <div class="chat-header">
-                <i class="fa-solid fa-arrow-left" id="btn-back" onclick="closeChat()" style="display:none;"></i>
+                <button class="header-icon-btn header-left-btn" id="btn-back" type="button" onclick="closeChat()" style="display:none;" aria-label="Назад к чатам">
+                    <i class="fa-solid fa-arrow-left"></i>
+                </button>
                 <div class="avatar-wrap">
                     <div id="active-emoji" class="avatar">👤</div>
                     <div id="active-status-dot" class="status-dot dot-offline"></div>
@@ -452,23 +454,20 @@
                     <div id="typing-indicator" class="typing-label" style="display:none; font-size:11px;">печатает...</div>
                     <div id="advanced-status" style="font-size:11px; color:var(--primary);">Не в сети</div>
                 </div>
-                <button class="header-icon-btn mobile-settings-btn" type="button" onclick="openSettings()" title="Настройки" aria-label="Настройки">
-                    <i class="fa-solid fa-gear"></i>
-                </button>
-                <div style="display:flex; gap:12px; align-items:center; flex-shrink:0;">
-                    <button class="header-icon-btn" id="btn-pin" style="display:none;" onclick="togglePinMessage()" title="Закрепить">
-                        <i class="fa-solid fa-thumbtack"></i>
-                    </button>
-                    <button class="header-icon-btn" id="btn-voice-call" style="display:none;" onclick="startVoiceCall()" title="Голосовой звонок">
-                        <i class="fa-solid fa-phone"></i>
-                    </button>
-                    <button class="header-icon-btn" id="btn-mute-chat" style="display:none;" onclick="toggleMuteChat()" title="Выключить звук чата">
-                        <i class="fa-solid fa-bell"></i>
-                    </button>
-                    <i class="fa-solid fa-video" id="btn-call" style="display:none; color:var(--primary); cursor:pointer; font-size:18px;" onclick="startCall()"></i>
-                    <i class="fa-solid fa-user-plus" id="add-member-btn" style="display:none; color:var(--primary); cursor:pointer; font-size:18px;" onclick="openModal('modal-member')"></i>
-                    <i class="fa-solid fa-sliders-h" style="display:none; color:var(--primary); cursor:pointer; font-size:18px;" id="btn-group-settings" onclick="openGroupSettingsBtn()"></i>
-                </div>
+                <details id="chat-compact-menu" class="compact-menu chat-compact-menu" style="display:none;">
+                    <summary class="header-icon-btn" aria-label="Действия чата" title="Действия чата">
+                        <i class="fa-solid fa-ellipsis-vertical"></i>
+                    </summary>
+                    <div class="compact-menu-panel">
+                        <button class="compact-menu-item" id="btn-call" type="button" onclick="startCall()"><i class="fa-solid fa-video"></i> Видеозвонок</button>
+                        <button class="compact-menu-item" id="btn-voice-call" type="button" onclick="startVoiceCall()"><i class="fa-solid fa-phone"></i> Голосовой звонок</button>
+                        <button class="compact-menu-item" id="btn-mute-chat" type="button" onclick="toggleMuteChat()"><i class="fa-solid fa-bell"></i> Выключить уведомления</button>
+                        <button class="compact-menu-item" id="btn-pin" type="button" onclick="togglePinMessage()"><i class="fa-solid fa-thumbtack"></i> Закрепить сообщение</button>
+                        <button class="compact-menu-item" id="add-member-btn" type="button" onclick="openModal('modal-member')"><i class="fa-solid fa-user-plus"></i> Добавить участника</button>
+                        <button class="compact-menu-item" id="btn-group-settings" type="button" onclick="openGroupSettingsBtn()"><i class="fa-solid fa-sliders"></i> Настройки группы</button>
+                        <button class="compact-menu-item" type="button" onclick="openSettings()"><i class="fa-solid fa-gear"></i> Настройки</button>
+                    </div>
+                </details>
             </div>
 
             <div id="pinned-messages" class="pinned-messages"></div>
