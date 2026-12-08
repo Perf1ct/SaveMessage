@@ -84,6 +84,7 @@ let pinnedMessages = {};
 let searchResults = [];
 let activeChatData = null;
 let messageSheetData = null;
+let profileRequestId = 0;
 let voiceNoteRecorder = null;
 let voiceNoteChunks = [];
 let voiceNoteStartedAt = 0;
@@ -96,12 +97,65 @@ let showOnlineStatus = true;
 let deferredMedia = new Map();
 let notificationChatData = [];
 let notificationListeners = new Map();
+let chatListUserUnsubs = [];
 
 // remote audio element (for voice calls autoplay handling)
 const remoteAudio = el('remote-audio');
 
 // Modified getBadge: return neutral small badge (no green)
 const getBadge = (v) => v ? `<i class="fa-solid fa-circle-check verified-badge"></i>` : '';
+
+function renderName(element, name, verified = false) {
+    if (!element) return;
+    const label = document.createElement('span');
+    label.className = 'display-name';
+    label.textContent = name || 'Пользователь';
+    element.replaceChildren(label);
+    if (verified) {
+        const badge = document.createElement('i');
+        badge.className = 'fa-solid fa-circle-check verified-badge';
+        badge.setAttribute('aria-label', 'Проверенный аккаунт');
+        element.appendChild(badge);
+    }
+}
+
+function setAvatarContent(element, avatarUrl, emoji = '👤') {
+    if (!element) return;
+    element.replaceChildren();
+    try {
+        const url = new URL(avatarUrl);
+        if (url.protocol === 'https:') {
+            const image = document.createElement('img');
+            image.src = url.href;
+            image.alt = '';
+            image.addEventListener('error', () => {
+                element.textContent = emoji || '👤';
+            }, { once: true });
+            element.appendChild(image);
+            return;
+        }
+    } catch (error) {
+        if (avatarUrl) console.warn('Ignoring invalid avatar URL.');
+    }
+    element.textContent = emoji || '👤';
+}
+
+function normalizeNickname(nickname) {
+    return String(nickname || '').trim().replace(/^@/, '').toLowerCase();
+}
+
+async function getUniqueUserByNickname(nickname) {
+    const normalizedNickname = normalizeNickname(nickname);
+    if (!normalizedNickname) return null;
+    const usersQuery = query(collection(db, 'users'), where('nickname', '==', normalizedNickname));
+    const usersSnapshot = await getDocs(usersQuery);
+    if (usersSnapshot.empty) return null;
+    if (usersSnapshot.size > 1) {
+        throw new Error('Этот ник используется несколькими аккаунтами. Найди человека в контактах, чтобы открыть его профиль.');
+    }
+    const userDoc = usersSnapshot.docs[0];
+    return { ...userDoc.data(), uid: userDoc.id };
+}
 
 // (unchanged) emojisByCategory, reactions, applyTheme, etc.
 const emojisByCategory = {
@@ -327,6 +381,7 @@ window.openModal = (id) => {
     if (node) node.style.display = 'flex';
 };
 window.closeAllModals = () => {
+    profileRequestId++;
     document.querySelectorAll('.modal-overlay').forEach(m => {
         if (m.id !== 'auth-screen' && m.id !== 'modal-incoming-call') m.style.display = 'none';
     });
@@ -372,10 +427,9 @@ window.forwardMsg = async (mId) => {
         const msg = snap.data();
         const nick = prompt("Введите ник получателя для пересылки сообщения:");
         if (!nick) return;
-        const q = query(collection(db, "users"), where("nickname", "==", nick));
-        const s = await getDocs(q);
-        if (s.empty) return alert("Пользователь не найден");
-        const target = s.docs[0].data();
+        const target = await getUniqueUserByNickname(nick);
+        if (!target) return alert("Пользователь не найден");
+        if (target.uid === user.uid) return alert("Нельзя переслать сообщение самому себе.");
         const cid = [user.uid, target.uid].sort().join("_");
         await setDoc(doc(db, "chats", cid), {
             id: cid,
@@ -401,7 +455,7 @@ window.forwardMsg = async (mId) => {
         alert('Переслано!');
     } catch (e) {
         console.error(e);
-        alert('Ошибка пересылки');
+        alert(e.message || 'Ошибка пересылки');
     }
 };
 
@@ -836,17 +890,16 @@ if (el('btn-auth')) {
     el('btn-auth').onclick = async () => {
         const email = el('auth-email').value.trim();
         const pass = el('auth-pass').value.trim();
-        const nick = el('reg-nick').value.trim().toLowerCase();
+        const nick = normalizeNickname(el('reg-nick').value);
         if (!email || !pass) return alert("Заполни поля!");
 
         try {
             if (el('reg-nick').style.display !== "none") {
                 if (!nick) return alert("Введите ник");
                 const q = query(collection(db, "users"), where("nickname", "==", nick));
-                // keep a soft check to avoid blocking in small private use
                 const existing = await getDocs(q);
                 if (!existing.empty) {
-                  console.warn("Nickname exists, but continuing (simple mode).");
+                    return alert("Этот ник уже занят. Выбери другой.");
                 }
                 const res = await createUserWithEmailAndPassword(auth, email, pass);
                 
@@ -911,7 +964,7 @@ onAuthStateChanged(auth, async (u) => {
     console.log("onAuthStateChanged ->", u?.uid);
     if (u) {
         const d = await getDoc(doc(db, "users", u.uid));
-        user = d.data();
+        user = { ...(d.data() || {}), uid: u.uid };
         showOnlineStatus = user?.showOnlineStatus !== false;
         if (el('auth-screen')) el('auth-screen').style.display = 'none';
         updateAvatarDisplay();
@@ -1201,161 +1254,181 @@ window.removeAvatarPhoto = async () => {
 
 // === CHAT LOGIC ===
 window.startDM = async () => {
-    const nick = el('search-user').value.trim().toLowerCase();
-    if (!nick || nick === user.nickname) return;
-    const q = query(collection(db, "users"), where("nickname", "==", nick));
-    const s = await getDocs(q);
-    if (s.empty) return alert("👤 Юзер не найден");
-    const target = s.docs[0].data();
-    const cid = [user.uid, target.uid].sort().join("_");
-    await setDoc(doc(db, "chats", cid), {
-        id: cid, 
-        type: 'dm', 
-        members: [user.uid, target.uid],
-        nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
-        emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
-        avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
-        verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
-        lastMessage: "💬 Чат открыт", 
-        typing: { [user.uid]: false, [target.uid]: false },
-        pinnedMessages: [],
-        createdAt: serverTimestamp()
-    }, { merge: true });
-    el('search-user').value = '';
+    const nick = normalizeNickname(el('search-user')?.value);
+    if (!nick || nick === normalizeNickname(user?.nickname)) return;
+    try {
+        const target = await getUniqueUserByNickname(nick);
+        if (!target) return alert("👤 Пользователь не найден");
+        const cid = [user.uid, target.uid].sort().join("_");
+        await setDoc(doc(db, "chats", cid), {
+            id: cid,
+            type: 'dm',
+            members: [user.uid, target.uid],
+            nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
+            emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
+            avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
+            verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
+            lastMessage: "💬 Чат открыт",
+            typing: { [user.uid]: false, [target.uid]: false },
+            pinnedMessages: [],
+            createdAt: serverTimestamp()
+        }, { merge: true });
+        el('search-user').value = '';
+    } catch (error) {
+        console.error("Could not start direct chat:", error);
+        alert(error.message || "Не удалось открыть чат.");
+    }
 };
 
 window.startDMWithId = async (userId) => {
-    const targetDoc = await getDoc(doc(db, "users", userId));
-    const target = targetDoc.data();
-    const cid = [user.uid, target.uid].sort().join("_");
-    await setDoc(doc(db, "chats", cid), {
-        id: cid, 
-        type: 'dm', 
-        members: [user.uid, target.uid],
-        nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
-        emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
-        avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
-        verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
-        lastMessage: "💬 Чат открыт", 
-        typing: { [user.uid]: false, [target.uid]: false },
-        pinnedMessages: [],
-        createdAt: serverTimestamp()
-    }, { merge: true });
-    closeAllModals();
+    if (!userId || userId === user?.uid) return;
+    try {
+        const targetDoc = await getDoc(doc(db, "users", userId));
+        if (!targetDoc.exists()) throw new Error("Пользователь не найден.");
+        const target = { ...targetDoc.data(), uid: targetDoc.id };
+        const cid = [user.uid, target.uid].sort().join("_");
+        await setDoc(doc(db, "chats", cid), {
+            id: cid,
+            type: 'dm',
+            members: [user.uid, target.uid],
+            nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
+            emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
+            avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
+            verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
+            lastMessage: "💬 Чат открыт",
+            typing: { [user.uid]: false, [target.uid]: false },
+            pinnedMessages: [],
+            createdAt: serverTimestamp()
+        }, { merge: true });
+        closeAllModals();
+    } catch (error) {
+        console.error("Could not start direct chat:", error);
+        alert(error.message || "Не удалось открыть чат.");
+    }
 };
 
-function loadChats() {
-    const q = query(collection(db, "chats"), where("members", "array-contains", user.uid), orderBy("createdAt", "desc"));
-    onSnapshot(q, (snap) => {
-        notificationChatData = snap.docs.map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }));
-        syncNotificationListeners();
-        const list = el('ui-chats');
-        if (!list) return;
-        list.innerHTML = '';
-        snap.forEach(dSnap => {
-            const c = dSnap.data();
-            let title, avatarHtml, isV = false, otherId = null;
-            if (c.type === 'group' || c.type === 'channel') {
-                title = c.name;
-                avatarHtml = c.groupAvatarUrl ? `<img src="${c.groupAvatarUrl}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">` : (c.type === 'channel' ? "📣" : "👥");
-            } else {
-                otherId = c.members.find(id => id !== user.uid);
-                title = c.nicks?.[otherId] || "User";
-                const otherUser = c.avatarUrls?.[otherId];
-                if (otherUser) {
-                    avatarHtml = `<img src="${otherUser}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-                } else {
-                    avatarHtml = c.emojis?.[otherId] || "👤";
-                }
-                isV = c.verified?.[otherId] || false;
-            }
+function renderChatList(chatDocs) {
+    chatListUserUnsubs.forEach(unsubscribe => unsubscribe());
+    chatListUserUnsubs = [];
+    notificationChatData = chatDocs.map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }));
+    syncNotificationListeners();
 
-            const div = document.createElement('div');
-            div.className = 'chat-item';
-            div.innerHTML = `
-                <div class="avatar-wrap">
-                    <div class="avatar">${avatarHtml}</div>
-                    <div id="status-${otherId || dSnap.id}" class="status-dot dot-offline"></div>
-                </div>
-                <div style="margin-left:15px; flex:1; overflow:hidden;">
-                    <div style="font-weight:600; display:flex; align-items:center; gap:5px;">${title} ${getBadge(isV)}</div>
-                    <div style="font-size:12px; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${c.lastMessage || "💬 Нет сообщений"}</div>
-                </div>
-            `;
-            if (otherId) {
-                onSnapshot(doc(db, "users", otherId), (uDoc) => {
-                    const dot = div.querySelector(`#status-${otherId}`);
-                    if (dot) dot.className = `status-dot ${uDoc.data()?.isOnline ? 'dot-online' : 'dot-offline'}`;
-                    const avatarDiv = div.querySelector('.avatar');
-                    const userData = uDoc.data();
-                    if (userData?.avatarUrl) {
-                        // use onerror fallback to avoid broken image
-                        avatarDiv.innerHTML = `<img src="${userData.avatarUrl}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-                    }
-                });
-            }
+    const list = el('ui-chats');
+    if (!list) return;
+    list.replaceChildren();
 
-            // Click avatar -> open user profile
-            const avatarWrap = div.querySelector('.avatar');
-            if (avatarWrap && otherId) {
-                avatarWrap.style.cursor = 'pointer';
-                avatarWrap.addEventListener('click', (ev) => {
-                    ev.stopPropagation();
-                    openUserProfile(otherId);
-                });
-            }
+    chatDocs.forEach(chatDoc => {
+        const chat = chatDoc.data();
+        const isGroup = chat.type === 'group' || chat.type === 'channel';
+        const otherId = !isGroup && Array.isArray(chat.members)
+            ? chat.members.find(memberId => memberId !== user.uid)
+            : null;
+        let title = isGroup ? (chat.name || 'Группа') : (chat.nicks?.[otherId] || 'Пользователь');
+        let isVerified = Boolean(chat.verified?.[otherId]);
 
-            div.onclick = () => openChat(dSnap.id, title, avatarHtml, isV, c);
-            list.appendChild(div);
-        });
-    }, (error) => {
-        console.error("loadChats snapshot error:", error);
-        // fallback without orderBy (in case index missing)
-        const qFallback = query(collection(db, "chats"), where("members", "array-contains", user.uid));
-        onSnapshot(qFallback, (snap2) => {
-            notificationChatData = snap2.docs.map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }));
-            syncNotificationListeners();
-            const list = el('ui-chats');
-            if (!list) return;
-            list.innerHTML = '';
-            snap2.forEach(dSnap => {
-                const c = dSnap.data();
-                let title = c.name || (c.nicks ? Object.values(c.nicks)[0] : 'Chat');
-                let avatarHtml = c.groupAvatarUrl ? `<img src="${c.groupAvatarUrl}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">` : (c.emoji || '👥');
-                const div = document.createElement('div');
-                div.className = 'chat-item';
-                div.innerHTML = `
-                    <div class="avatar-wrap"><div class="avatar">${avatarHtml}</div></div>
-                    <div style="margin-left:15px; flex:1; overflow:hidden;">
-                        <div style="font-weight:600;">${title}</div>
-                        <div style="font-size:12px; color:var(--text-muted);">${c.lastMessage || ""}</div>
-                    </div>
-                `;
-                div.onclick = () => openChat(dSnap.id, title, avatarHtml, false, c);
-                list.appendChild(div);
+        const row = document.createElement('div');
+        row.className = 'chat-item';
+
+        const avatarWrap = document.createElement('div');
+        avatarWrap.className = 'avatar-wrap';
+        const avatar = document.createElement('div');
+        avatar.className = 'avatar';
+        setAvatarContent(
+            avatar,
+            isGroup ? chat.groupAvatarUrl : chat.avatarUrls?.[otherId],
+            isGroup ? (chat.type === 'channel' ? '📣' : '👥') : (chat.emojis?.[otherId] || '👤')
+        );
+        const statusDot = document.createElement('div');
+        statusDot.className = 'status-dot dot-offline';
+        avatarWrap.append(avatar, statusDot);
+
+        const info = document.createElement('div');
+        info.className = 'chat-item-info';
+        const titleElement = document.createElement('div');
+        titleElement.className = 'chat-item-title';
+        titleElement.style.cssText = 'font-weight:600; display:flex; align-items:center; gap:5px;';
+        renderName(titleElement, title, isVerified);
+        const preview = document.createElement('div');
+        preview.className = 'chat-item-preview';
+        preview.textContent = chat.lastMessage || '💬 Нет сообщений';
+        info.append(titleElement, preview);
+        row.append(avatarWrap, info);
+        list.appendChild(row);
+
+        if (otherId) {
+            avatar.style.cursor = 'pointer';
+            avatar.addEventListener('click', event => {
+                event.stopPropagation();
+                openUserProfile(otherId);
             });
-        }, (err2) => {
-            console.error("loadChats fallback error:", err2);
+            chatListUserUnsubs.push(onSnapshot(doc(db, 'users', otherId), userDoc => {
+                if (!userDoc.exists()) return;
+                const profile = userDoc.data();
+                if (profile.nickname) {
+                    title = profile.nickname;
+                    chat.nicks = { ...(chat.nicks || {}), [otherId]: title };
+                }
+                isVerified = Boolean(profile.isVerify);
+                chat.verified = { ...(chat.verified || {}), [otherId]: isVerified };
+                chat.avatarUrls = { ...(chat.avatarUrls || {}), [otherId]: profile.avatarUrl || null };
+                chat.emojis = { ...(chat.emojis || {}), [otherId]: profile.emoji || '👤' };
+                renderName(titleElement, title, isVerified);
+                setAvatarContent(avatar, profile.avatarUrl, profile.emoji);
+                statusDot.className = `status-dot ${profile.isOnline && profile.showOnlineStatus !== false ? 'dot-online' : 'dot-offline'}`;
+            }, error => console.error(`Could not load chat profile ${otherId}:`, error)));
+        }
+
+        row.addEventListener('click', () => openChat(chatDoc.id, title, avatar, isVerified, chat));
+    });
+}
+
+function loadChats() {
+    const chatsQuery = query(
+        collection(db, 'chats'),
+        where('members', 'array-contains', user.uid),
+        orderBy('createdAt', 'desc')
+    );
+    onSnapshot(chatsQuery, snapshot => {
+        renderChatList(snapshot.docs);
+    }, error => {
+        console.error('loadChats snapshot error:', error);
+        const fallbackQuery = query(collection(db, 'chats'), where('members', 'array-contains', user.uid));
+        onSnapshot(fallbackQuery, snapshot => renderChatList(snapshot.docs), fallbackError => {
+            console.error('loadChats fallback error:', fallbackError);
         });
     });
 }
 
-window.openChat = function(id, name, avatarHtml, isV, chatData) {
+window.openChat = function(id, name, avatarSource, isV, chatData) {
     activeChatId = id;
     activeChatMembers = chatData.members;
     activeChatData = chatData;
     pinnedMessages[id] = chatData.pinnedMessages || [];
     let otherId = chatData.type === 'dm' ? chatData.members.find(u => u !== user.uid) : null;
 
-    el('active-name').innerHTML = `${name} ${getBadge(isV)}`;
-    el('active-emoji').innerHTML = avatarHtml;
-    el('add-member-btn').style.display = (chatData.type === 'group' || chatData.type === 'channel') ? 'block' : 'none';
-    el('btn-call').style.display = 'block';
-    el('btn-voice-call').style.display = 'block';
-    el('btn-mute-chat').style.display = 'inline-flex';
+    renderName(el('active-name'), name, isV);
+    el('chat-compact-menu').open = false;
+    el('active-emoji').onclick = null;
+    el('active-emoji').style.cursor = 'default';
+    el('active-status-dot').className = 'status-dot dot-offline';
+    el('active-status-dot').style.display = otherId ? 'block' : 'none';
+    el('advanced-status').textContent = chatData.type === 'group' || chatData.type === 'channel'
+        ? (chatData.type === 'channel' ? 'Канал' : 'Группа')
+        : 'Не в сети';
+    if (avatarSource instanceof Element) {
+        const image = avatarSource.querySelector('img');
+        setAvatarContent(el('active-emoji'), image?.src, avatarSource.textContent?.trim() || '👤');
+    } else {
+        setAvatarContent(el('active-emoji'), null, avatarSource || '👤');
+    }
+    el('add-member-btn').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
+    el('btn-call').classList.remove('is-hidden');
+    el('btn-voice-call').classList.remove('is-hidden');
+    el('btn-mute-chat').classList.remove('is-hidden');
+    el('chat-compact-menu').style.display = 'block';
     updateMuteChatButton();
-    el('btn-group-settings').style.display = (chatData.type === 'group' || chatData.type === 'channel') ? 'block' : 'none';
-    el('btn-pin').style.display = (chatData.type === 'group' || chatData.type === 'channel') ? 'block' : 'none';
+    el('btn-group-settings').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
+    el('btn-pin').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
     const canPost = chatData.type !== 'channel' || (chatData.admins || Object.keys(chatData.roles || {}).filter(uid => chatData.roles[uid] === 'admin')).includes(user.uid);
     el('input-msg').disabled = !canPost;
     el('voice-note-btn').disabled = !canPost;
@@ -1378,13 +1451,18 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
 
     if (otherId) {
         unsubStatus = onSnapshot(doc(db, "users", otherId), (uDoc) => {
-            el('active-status-dot').className = `status-dot ${uDoc.data()?.isOnline ? 'dot-online' : 'dot-offline'}`;
+            if (activeChatId !== id) return;
+            if (!uDoc.exists()) return;
             const userData = uDoc.data();
-            el('advanced-status').innerText = userData?.advancedStatus || 'Не в сети';
-            if (userData?.avatarUrl) {
-                el('active-emoji').innerHTML = `<img src="${userData.avatarUrl}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-            }
-            // make header avatar clickable to open profile
+            const isOnline = Boolean(userData.isOnline && userData.showOnlineStatus !== false);
+            el('active-status-dot').className = `status-dot ${isOnline ? 'dot-online' : 'dot-offline'}`;
+            el('advanced-status').innerText = isOnline ? (userData.advancedStatus || 'В сети') : 'Не в сети';
+            renderName(el('active-name'), userData.nickname || name, userData.isVerify);
+            activeChatData.nicks = { ...(activeChatData.nicks || {}), [otherId]: userData.nickname || name };
+            activeChatData.verified = { ...(activeChatData.verified || {}), [otherId]: Boolean(userData.isVerify) };
+            activeChatData.avatarUrls = { ...(activeChatData.avatarUrls || {}), [otherId]: userData.avatarUrl || null };
+            activeChatData.emojis = { ...(activeChatData.emojis || {}), [otherId]: userData.emoji || '👤' };
+            setAvatarContent(el('active-emoji'), userData.avatarUrl, userData.emoji);
             const headerAvatar = el('active-emoji');
             if (headerAvatar) {
                 headerAvatar.style.cursor = 'pointer';
@@ -1394,6 +1472,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
     }
 
     unsubTyping = onSnapshot(doc(db, "chats", id), (cDoc) => {
+        if (activeChatId !== id) return;
         const data = cDoc.data();
         const typingUsers = Object.keys(data?.typing || {}).filter(k => k !== user.uid && data.typing[k]);
         el('typing-indicator').style.display = typingUsers.length > 0 ? 'block' : 'none';
@@ -1401,6 +1480,7 @@ window.openChat = function(id, name, avatarHtml, isV, chatData) {
 
     const q = query(collection(db, `chats/${id}/messages`), orderBy("createdAt", "asc"), limit(100));
     unsubMsgs = onSnapshot(q, (snap) => {
+        if (activeChatId !== id) return;
         const box = el('ui-msgs');
         if (!box) return;
         const wasAtBottom = isScrolledToBottom;
@@ -1502,17 +1582,20 @@ function updateMuteChatButton() {
     const button = el('btn-mute-chat');
     if (!button || !activeChatId) return;
     const isMuted = mutedChats.includes(activeChatId);
-    button.innerHTML = isMuted
-        ? '<i class="fa-solid fa-bell-slash"></i>'
-        : '<i class="fa-solid fa-bell"></i>';
-    button.title = isMuted ? 'Включить уведомления для чата' : 'Выключить уведомления для чата';
-    button.setAttribute('aria-label', button.title);
+    const label = isMuted ? 'Включить уведомления для чата' : 'Выключить уведомления для чата';
+    const icon = document.createElement('i');
+    icon.className = isMuted ? 'fa-solid fa-bell-slash' : 'fa-solid fa-bell';
+    button.replaceChildren(icon, document.createTextNode(label));
+    button.title = label;
+    button.setAttribute('aria-label', label);
     button.setAttribute('aria-pressed', String(isMuted));
 }
 
 window.closeChat = () => {
     el('app').classList.remove('show-chat');
     syncMobileNavigation();
+    el('chat-compact-menu').open = false;
+    el('chat-compact-menu').style.display = 'none';
     if (unsubMsgs) unsubMsgs();
     if (unsubStatus) unsubStatus();
     if (unsubTyping) unsubTyping();
@@ -2450,36 +2533,51 @@ window.saveProfile = async () => {
 
 // === USER PROFILE ===
 window.openUserProfile = async (userId) => {
+    const requestId = ++profileRequestId;
+    selectedUserProfile = null;
+    el('profile-user-nick').textContent = 'Загрузка профиля...';
+    el('profile-status-text').textContent = '';
+    el('profile-user-bio').textContent = '';
+    el('profile-user-bio').style.display = 'none';
+    setAvatarContent(el('user-avatar-large'), null, '👤');
+    ['profile-start-chat', 'profile-start-call', 'profile-block-user'].forEach(id => {
+        el(id).disabled = true;
+    });
+    openModal('modal-user-profile');
     try {
         const userDoc = await getDoc(doc(db, "users", userId));
-        const userData = userDoc.data();
+        if (requestId !== profileRequestId) return;
+        if (!userDoc.exists()) throw new Error("Пользователь не найден.");
+        const userData = { ...userDoc.data(), uid: userDoc.id };
 
-        selectedUserProfile = {
-            uid: userId,
-            ...userData
-        };
+        selectedUserProfile = userData;
 
-        el('profile-user-nick').innerText = "@" + userData.nickname;
-        el('profile-status-text').innerText = userData.isOnline ? "✅ В сети" : "⏱️ Не в сети";
+        el('profile-user-nick').textContent = "@" + (userData.nickname || 'Пользователь');
+        const isOnline = Boolean(userData.isOnline && userData.showOnlineStatus !== false);
+        el('profile-status-text').textContent = isOnline ? "В сети" : "Не в сети";
         el('profile-user-bio').innerText = userData.bio || '';
         el('profile-user-bio').style.display = userData.bio ? 'block' : 'none';
         const blockButton = el('profile-block-user');
-        if (blockButton) blockButton.innerHTML = blockedUsers.includes(userId)
-            ? '<i class="fa-solid fa-unlock"></i> Разблокировать'
-            : '<i class="fa-solid fa-ban"></i> Заблокировать';
+        if (blockButton) {
+            blockButton.disabled = false;
+            blockButton.innerHTML = blockedUsers.includes(userId)
+                ? '<i class="fa-solid fa-unlock"></i> Разблокировать'
+                : '<i class="fa-solid fa-ban"></i> Заблокировать';
+        }
+        el('profile-start-chat').disabled = false;
+        el('profile-start-call').disabled = false;
         el('profile-user-status').querySelector('.status-dot').className =
-            `status-dot ${userData.isOnline ? 'dot-online' : 'dot-offline'}`;
+            `status-dot ${isOnline ? 'dot-online' : 'dot-offline'}`;
 
         const avatarDiv = el('user-profile-content').querySelector('.user-avatar-large');
-        if (userData.avatarUrl) {
-            avatarDiv.innerHTML = `<img src="${userData.avatarUrl}" style="width:100%; height:100%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-        } else {
-            avatarDiv.innerText = userData.emoji || "👤";
-        }
+        setAvatarContent(avatarDiv, userData.avatarUrl, userData.emoji);
 
-        openModal('modal-user-profile');
     } catch (e) {
         console.error("Error loading profile:", e);
+        if (requestId === profileRequestId) {
+            closeAllModals();
+            alert(e.message || "Не удалось загрузить профиль.");
+        }
     }
 };
 
@@ -2489,7 +2587,7 @@ window.toggleBlockSelectedUser = () => {
     blockedUsers = blockedUsers.includes(id) ? blockedUsers.filter(uid => uid !== id) : [...blockedUsers, id];
     localStorage.setItem('blockedUsers', JSON.stringify(blockedUsers));
     closeAllModals();
-    if (activeChatId) openChat(activeChatId, el('active-name').innerText, el('active-emoji').innerHTML, false, activeChatData);
+    if (activeChatId) openChat(activeChatId, el('active-name').innerText, el('active-emoji'), false, activeChatData);
 };
 
 window.startDMWithNick = async () => {
@@ -2577,22 +2675,25 @@ window.toggleMuteChat = () => {
 };
 
 window.confirmAddMember = async () => {
-    const nick = el('member-nick').value.trim().toLowerCase();
+    const nick = normalizeNickname(el('member-nick')?.value);
     const role = el('member-role')?.value || 'member';
-    const q = query(collection(db, "users"), where("nickname", "==", nick));
-    const s = await getDocs(q);
-    if (s.empty) return alert("❌ Не найден");
-    
-    const memberId = s.docs[0].data().uid;
-    await updateDoc(doc(db, "chats", activeChatId), { 
-        members: arrayUnion(memberId),
-        [`roles.${memberId}`]: role
-    });
+    if (!activeChatId || !nick) return;
+    try {
+        const member = await getUniqueUserByNickname(nick);
+        if (!member) return alert("Пользователь не найден.");
+        const memberId = member.uid;
+        await updateDoc(doc(db, "chats", activeChatId), {
+            members: arrayUnion(memberId),
+            [`roles.${memberId}`]: role
+        });
 
-    if (!activeChatMembers.includes(memberId)) activeChatMembers.push(memberId);
-
-    el('member-nick').value = '';
-    closeAllModals();
+        if (!activeChatMembers.includes(memberId)) activeChatMembers.push(memberId);
+        el('member-nick').value = '';
+        closeAllModals();
+    } catch (error) {
+        console.error("Could not add group member:", error);
+        alert(error.message || "Не удалось добавить участника.");
+    }
 };
 
 window.openGroupSettingsBtn = () => {
@@ -2902,6 +3003,24 @@ document.addEventListener('DOMContentLoaded', () => {
     loadStickers();
     refreshSettingsControls();
 
+    document.querySelectorAll('.compact-menu-panel').forEach(panel => {
+        panel.addEventListener('click', event => {
+            if (event.target.closest('button')) panel.closest('details').open = false;
+        });
+    });
+    document.addEventListener('click', event => {
+        document.querySelectorAll('.compact-menu[open]').forEach(menu => {
+            if (!menu.contains(event.target)) menu.open = false;
+        });
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        document.querySelectorAll('.compact-menu[open]').forEach(menu => {
+            menu.open = false;
+            menu.querySelector('summary')?.focus();
+        });
+    });
+
     const contactsModal = el('modal-contacts');
     if (contactsModal) {
         const observer = new MutationObserver(() => {
@@ -2923,79 +3042,118 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // === CONTACTS ===
 window.loadContacts = async () => {
-    const q = query(collection(db, "chats"), where("members", "array-contains", user.uid));
-    const snap = await getDocs(q);
     const contactsContainer = el('contacts-list');
     if (!contactsContainer) return;
-    contactsContainer.innerHTML = '';
-
-    const contacts = new Map();
-    snap.forEach(chatDoc => {
-        const chat = chatDoc.data();
-        if (chat.type === 'dm') {
+    if (!user?.uid) return;
+    contactsContainer.textContent = 'Загрузка контактов...';
+    try {
+        const q = query(collection(db, "chats"), where("members", "array-contains", user.uid));
+        const snap = await getDocs(q);
+        const contacts = new Map();
+        snap.forEach(chatDoc => {
+            const chat = chatDoc.data();
+            if (chat.type !== 'dm' || !Array.isArray(chat.members)) return;
             const otherId = chat.members.find(id => id !== user.uid);
-            if (otherId && !contacts.has(otherId)) {
-                contacts.set(otherId, {
-                    nick: chat.nicks[otherId],
-                    emoji: chat.emojis[otherId],
-                    avatar: chat.avatarUrls?.[otherId],
-                    id: otherId
-                });
-            }
-        }
-    });
-
-    if (contacts.size === 0) {
-        contactsContainer.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">📭 Нет контактов</div>';
-        return;
-    }
-
-    contacts.forEach(contact => {
-        const div = document.createElement('div');
-        div.className = 'contact-item';
-        div.style.display = 'flex';
-        div.style.justifyContent = 'space-between';
-        div.style.alignItems = 'center';
-        div.style.padding = '10px';
-        div.style.borderBottom = '1px solid rgba(255,255,255,0.02)';
-
-        const left = document.createElement('div');
-        left.style.display = 'flex';
-        left.style.gap = '10px';
-        left.style.alignItems = 'center';
-        left.style.cursor = 'pointer';
-
-        const avatarWrap = document.createElement('div');
-        avatarWrap.className = 'contact-avatar avatar small';
-        if (contact.avatar) {
-            avatarWrap.innerHTML = `<img src="${contact.avatar}" style="width:100%; height:100%; border-radius:50%; object-fit:cover;" onerror="this.onerror=null;this.src='/assets/default-avatar.png'">`;
-        } else {
-            avatarWrap.innerText = contact.emoji || '👤';
-        }
-
-        const name = document.createElement('div');
-        name.innerHTML = `<div style="font-weight:500;">@${contact.nick}</div>`;
-
-        left.appendChild(avatarWrap);
-        left.appendChild(name);
-
-        left.addEventListener('click', () => {
-            openUserProfile(contact.id);
+            if (!otherId || contacts.has(otherId)) return;
+            contacts.set(otherId, {
+                id: otherId,
+                nick: chat.nicks?.[otherId],
+                emoji: chat.emojis?.[otherId],
+                avatar: chat.avatarUrls?.[otherId]
+            });
         });
 
-        const actions = document.createElement('div');
-        actions.innerHTML = `
-            <button class="primary-btn" style="padding:8px 10px; margin-right:6px;" onclick="startDMWithId('${contact.id}')"><i class="fa-solid fa-comment"></i></button>
-            <button class="primary-btn" style="padding:8px 10px;" onclick="startCallWithId('${contact.id}')"><i class="fa-solid fa-phone"></i></button>
-        `;
-        // prevent bubbling when clicking actions (so left click opens profile)
-        actions.querySelectorAll('button').forEach(b => b.addEventListener('click', (e)=>e.stopPropagation()));
+        const profiles = await Promise.all([...contacts.values()].map(async contact => {
+            try {
+                const profileDoc = await getDoc(doc(db, "users", contact.id));
+                if (profileDoc.exists()) {
+                    const profile = profileDoc.data();
+                    return {
+                        ...contact,
+                        ...profile,
+                        id: profileDoc.id,
+                        avatar: profile.avatarUrl || null,
+                        emoji: profile.emoji || contact.emoji
+                    };
+                }
+            } catch (error) {
+                console.error(`Could not load contact ${contact.id}:`, error);
+            }
+            return contact;
+        }));
 
-        div.appendChild(left);
-        div.appendChild(actions);
+        contactsContainer.replaceChildren();
+        if (!profiles.length) {
+            contactsContainer.textContent = '📭 Нет контактов';
+            return;
+        }
 
-        contactsContainer.appendChild(div);
-    });
+        const nicknameCounts = new Map();
+        profiles.forEach(profile => {
+            const key = normalizeNickname(profile.nickname || profile.nick) || 'пользователь';
+            nicknameCounts.set(key, (nicknameCounts.get(key) || 0) + 1);
+        });
+
+        profiles.forEach(contact => {
+            const div = document.createElement('div');
+            div.className = 'contact-item';
+            const nickname = contact.nickname || contact.nick || 'Пользователь';
+            div.dataset.search = `${normalizeNickname(nickname)} ${contact.id.toLowerCase()}`;
+
+            const left = document.createElement('button');
+            left.className = 'contact-profile-button';
+            left.type = 'button';
+            const avatar = document.createElement('div');
+            avatar.className = 'contact-avatar avatar small';
+            setAvatarContent(avatar, contact.avatarUrl || contact.avatar, contact.emoji);
+
+            const name = document.createElement('span');
+            name.className = 'contact-name';
+            name.textContent = '@' + nickname;
+            if ((nicknameCounts.get(normalizeNickname(nickname)) || 0) > 1) {
+                const idHint = document.createElement('small');
+                idHint.textContent = `ID ${contact.id.slice(0, 6)}`;
+                name.appendChild(idHint);
+            }
+            left.append(avatar, name);
+            left.addEventListener('click', () => openUserProfile(contact.id));
+
+            const actions = document.createElement('div');
+            actions.className = 'contact-actions';
+            const messageButton = document.createElement('button');
+            messageButton.className = 'primary-btn';
+            messageButton.type = 'button';
+            messageButton.title = 'Написать';
+            messageButton.setAttribute('aria-label', `Написать: ${nickname}`);
+            messageButton.innerHTML = '<i class="fa-solid fa-comment"></i>';
+            messageButton.addEventListener('click', () => startDMWithId(contact.id));
+            const callButton = document.createElement('button');
+            callButton.className = 'primary-btn';
+            callButton.type = 'button';
+            callButton.title = 'Позвонить';
+            callButton.setAttribute('aria-label', `Позвонить: ${nickname}`);
+            callButton.innerHTML = '<i class="fa-solid fa-phone"></i>';
+            callButton.addEventListener('click', () => startCallWithId(contact.id));
+            actions.append(messageButton, callButton);
+            div.append(left, actions);
+            contactsContainer.appendChild(div);
+        });
+
+        const searchInput = el('contacts-search');
+        if (searchInput) {
+            const filterContacts = () => {
+                const searchTerm = normalizeNickname(searchInput.value);
+                contactsContainer.querySelectorAll('.contact-item').forEach(row => {
+                    row.hidden = !row.dataset.search.includes(searchTerm);
+                });
+            };
+            searchInput.oninput = filterContacts;
+            filterContacts();
+        }
+    } catch (error) {
+        console.error("Could not load contacts:", error);
+        contactsContainer.textContent = 'Не удалось загрузить контакты.';
+    }
 };
 
 // === DEBUG HELPERS & MOBILE UI FIXES ===
