@@ -8,7 +8,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
 import {
   getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
-  onAuthStateChanged, signOut, signInAnonymously, sendPasswordResetEmail
+  onAuthStateChanged, signOut, signInAnonymously, sendPasswordResetEmail, deleteUser
 } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js";
 import {
   getDatabase, ref, set, onChildAdded, onValue, push, remove, onDisconnect
@@ -79,6 +79,7 @@ let searchResults = [];
 let activeChatData = null;
 let messageSheetData = null;
 let profileRequestId = 0;
+let unsubAnnouncements = null;
 let voiceNoteRecorder = null;
 let voiceNoteChunks = [];
 let voiceNoteStartedAt = 0;
@@ -94,6 +95,8 @@ let notificationListeners = new Map();
 let chatListUserUnsubs = [];
 let activeCallId = null;
 let incomingCallId = null;
+let cachedTurnConfiguration = null;
+let turnConfigurationPromise = null;
 
 function normalizeChatType(chat) {
     if (!chat) return 'dm';
@@ -109,19 +112,60 @@ function createCallId() {
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function getRtcConfiguration() {
+function getConfiguredWorkerUrl() {
+    return (
+        localStorage.getItem('catboxProxyUrl') ||
+        window.PAPA_SEND_CONFIG?.workerUrl ||
+        ''
+    ).trim().replace(/\/+$/, '');
+}
+
+async function getTurnConfiguration() {
+    if (cachedTurnConfiguration && cachedTurnConfiguration.cacheUntil > Date.now()) {
+        return cachedTurnConfiguration.value;
+    }
+    if (turnConfigurationPromise) return turnConfigurationPromise;
+
+    const workerUrl = getConfiguredWorkerUrl();
+    if (!workerUrl || !auth.currentUser) return null;
+
+    turnConfigurationPromise = (async () => {
+        const idToken = await auth.currentUser.getIdToken();
+        const result = await fetch(`${workerUrl}/turn-credentials`, {
+            headers: { Authorization: `Bearer ${idToken}` }
+        });
+        if (!result.ok) {
+            throw new Error('Не удалось получить настройки звонка. Обновите Worker или обратитесь к владельцу приложения.');
+        }
+        const config = await result.json();
+        if (!Array.isArray(config.urls)) {
+            throw new Error('Worker вернул некорректные настройки звонка.');
+        }
+        const expiresAt = Number(config.expiresAt) * 1000;
+        cachedTurnConfiguration = {
+            value: config,
+            cacheUntil: expiresAt > Date.now() ? expiresAt - 30000 : Date.now() + 60000
+        };
+        return config;
+    })();
+
+    try {
+        return await turnConfigurationPromise;
+    } finally {
+        turnConfigurationPromise = null;
+    }
+}
+
+async function getRtcConfiguration() {
     const iceServers = [
         { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
     ];
-    const turnUrls = (localStorage.getItem('turnServerUrls') || '')
-        .split(/[\n,]+/)
-        .map(url => url.trim())
-        .filter(Boolean);
-    if (turnUrls.length) {
+    const turnConfig = await getTurnConfiguration();
+    if (turnConfig?.urls.length) {
         iceServers.push({
-            urls: turnUrls,
-            username: localStorage.getItem('turnServerUsername') || '',
-            credential: localStorage.getItem('turnServerCredential') || ''
+            urls: turnConfig.urls,
+            username: turnConfig.username,
+            credential: turnConfig.credential
         });
     }
     return { iceServers, iceCandidatePoolSize: 10 };
@@ -135,7 +179,7 @@ function setCallConnectionStatus(state, type = voiceCallActive ? 'voice' : 'vide
         connecting: 'Соединение...',
         connected: 'Звонок соединён',
         disconnected: 'Связь прервана, пытаемся восстановить...',
-        failed: 'Не удалось соединиться. Проверьте TURN-настройки.',
+        failed: 'Не удалось соединиться. Попросите владельца приложения проверить TURN-настройки.',
         closed: 'Звонок завершён'
     };
     status.textContent = messages[state] || 'Соединение...';
@@ -187,7 +231,7 @@ async function compressImage(file, maxWidth = 1600, quality = 0.82) {
 
 const getBadge = (v) => v ? '<i class="fa-solid fa-circle-check verified-badge" aria-label="Верифицированный аккаунт"></i>' : '';
 
-function renderName(element, name, verified = false) {
+function renderName(element, name, verified = false, isAdmin = false) {
     if (!element) return;
     const label = document.createElement('span');
     label.className = 'display-name';
@@ -199,6 +243,17 @@ function renderName(element, name, verified = false) {
         badge.setAttribute('aria-label', 'Верифицированный аккаунт');
         element.appendChild(badge);
     }
+    if (isAdmin) {
+        const badge = document.createElement('i');
+        badge.className = 'fa-solid fa-crown admin-badge';
+        badge.setAttribute('aria-label', 'Администратор Papa Send');
+        badge.title = 'Администратор Papa Send';
+        element.appendChild(badge);
+    }
+}
+
+function isAppAdmin() {
+    return user?.role === 'admin';
 }
 
 function setAvatarContent(element, avatarUrl, emoji = '👤') {
@@ -237,6 +292,37 @@ async function getUniqueUserByNickname(nickname) {
     }
     const userDoc = usersSnapshot.docs[0];
     return { ...userDoc.data(), uid: userDoc.id };
+}
+
+async function ensureDirectChat(otherUser) {
+    if (!user?.uid || !otherUser?.uid || otherUser.uid === user.uid) {
+        throw new Error('Не удалось определить собеседника.');
+    }
+    const chatId = [user.uid, otherUser.uid].sort().join('_');
+    const chatRef = doc(db, 'chats', chatId);
+    const existing = await getDoc(chatRef);
+    if (existing.exists()) {
+        const members = existing.data().members;
+        if (!Array.isArray(members) || !members.includes(user.uid) || !members.includes(otherUser.uid)) {
+            throw new Error('Найден некорректный прямой чат.');
+        }
+        return chatId;
+    }
+
+    await setDoc(chatRef, {
+        id: chatId,
+        type: 'dm',
+        members: [user.uid, otherUser.uid],
+        nicks: { [user.uid]: user.nickname, [otherUser.uid]: otherUser.nickname },
+        emojis: { [user.uid]: user.emoji, [otherUser.uid]: otherUser.emoji },
+        avatarUrls: { [user.uid]: user.avatarUrl || null, [otherUser.uid]: otherUser.avatarUrl || null },
+        verified: { [user.uid]: Boolean(user.isVerify), [otherUser.uid]: Boolean(otherUser.isVerify) },
+        lastMessage: '💬 Чат открыт',
+        typing: { [user.uid]: false, [otherUser.uid]: false },
+        pinnedMessages: [],
+        createdAt: serverTimestamp()
+    });
+    return chatId;
 }
 
 const reactions = ['👍', '❤️', '😂', '😢', '😡', '🔥'];
@@ -463,9 +549,16 @@ window.closeAllModals = () => {
 window.deleteMsg = async (mId) => {
     if (!confirm("Удалить это сообщение?")) return;
     try {
-        await deleteDoc(doc(db, `chats/${activeChatId}/messages`, mId));
-    } catch (e) {
-        console.error(e);
+        const messageRef = doc(db, `chats/${activeChatId}/messages`, mId);
+        const message = await getDoc(messageRef);
+        if (!message.exists()) return;
+        if (message.data().senderId !== user.uid && !isAppAdmin()) {
+            return alert('Можно удалять только свои сообщения.');
+        }
+        await deleteDoc(messageRef);
+    } catch (error) {
+        console.error('Could not delete message:', error);
+        alert('Не удалось удалить сообщение: ' + (error.message || error));
     }
 };
 
@@ -503,26 +596,17 @@ window.forwardMsg = async (mId) => {
         const target = await getUniqueUserByNickname(nick);
         if (!target) return alert("Пользователь не найден");
         if (target.uid === user.uid) return alert("Нельзя переслать сообщение самому себе.");
-        const cid = [user.uid, target.uid].sort().join("_");
-        await setDoc(doc(db, "chats", cid), {
-            id: cid,
-            type: 'dm',
-            members: [user.uid, target.uid],
-            nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
-            emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
-            avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
-            verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
-            lastMessage: "💬 Чат открыт",
-            typing: { [user.uid]: false, [target.uid]: false },
-            pinnedMessages: [],
-            createdAt: serverTimestamp()
-        }, { merge: true });
+        const cid = await ensureDirectChat(target);
         const fwd = {
             text: `🔁 Переслано от @${msg.senderNick || 'user'}: ${msg.text || (msg.type || 'Медиа')}`,
             senderId: user.uid,
             senderNick: user.nickname,
+            senderVerified: Boolean(user.isVerify),
+            senderRole: isAppAdmin() ? 'admin' : 'user',
             createdAt: serverTimestamp(),
-            forwardedFrom: { chatId: activeChatId, messageId: mId }
+            forwardedFrom: { chatId: activeChatId, messageId: mId },
+            reactions: {},
+            status: 'delivered'
         };
         await addDoc(collection(db, `chats/${cid}/messages`), fwd);
         alert('Переслано!');
@@ -952,12 +1036,18 @@ if (el('btn-auth')) {
         try {
             if (el('reg-nick').style.display !== "none") {
                 if (!nick) return alert("Введите ник");
+                const res = await createUserWithEmailAndPassword(auth, email, pass);
                 const q = query(collection(db, "users"), where("nickname", "==", nick));
                 const existing = await getDocs(q);
                 if (!existing.empty) {
+                    try {
+                        await deleteUser(res.user);
+                    } catch (cleanupError) {
+                        console.error("Could not remove duplicate-nickname account:", cleanupError);
+                        return alert("Этот ник уже занят. Не удалось автоматически удалить созданный аккаунт — удали его в Firebase Authentication и выбери другой ник.");
+                    }
                     return alert("Этот ник уже занят. Выбери другой.");
                 }
-                const res = await createUserWithEmailAndPassword(auth, email, pass);
                 
                 await setDoc(doc(db, "users", res.user.uid), {
                     uid: res.user.uid,
@@ -1018,22 +1108,265 @@ if (el('btn-guest')) {
 
 onAuthStateChanged(auth, async (u) => {
     console.log("onAuthStateChanged ->", u?.uid);
+    if (unsubAnnouncements) {
+        unsubAnnouncements();
+        unsubAnnouncements = null;
+    }
     if (u) {
         const d = await getDoc(doc(db, "users", u.uid));
         user = { ...(d.data() || {}), uid: u.uid };
         showOnlineStatus = user?.showOnlineStatus !== false;
         if (el('auth-screen')) el('auth-screen').style.display = 'none';
+        refreshAdminPanelAccess();
         updateAvatarDisplay();
         refreshSettingsControls();
         setupPresence();
         loadChats();
+        startAnnouncementListener();
         listenForIncomingCallsRTDB();
         loadThemePicker();
     } else {
         user = null;
+        refreshAdminPanelAccess();
         if (el('auth-screen')) el('auth-screen').style.display = 'flex';
     }
 });
+
+function refreshAdminPanelAccess() {
+    el('admin-panel-button')?.classList.toggle('is-hidden', !isAppAdmin());
+    if (el('profile-nick') && user) {
+        renderName(el('profile-nick'), '@' + (user.nickname || ''), Boolean(user.isVerify), isAppAdmin());
+    }
+}
+
+function startAnnouncementListener() {
+    const announcementsQuery = query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(10));
+    unsubAnnouncements = onSnapshot(announcementsQuery, snapshot => {
+        let seenIds = [];
+        try {
+            seenIds = JSON.parse(localStorage.getItem('seenAnnouncements') || '[]');
+            if (!Array.isArray(seenIds)) seenIds = [];
+        } catch (error) {
+            console.error('Could not read seen announcements:', error);
+        }
+        const seen = new Set(seenIds);
+        const unseen = snapshot.docs.filter(announcement => !seen.has(announcement.id));
+        if (!unseen.length) return;
+
+        const latest = unseen[0];
+        showAnnouncementToast(latest.data());
+        unseen.forEach(announcement => seen.add(announcement.id));
+        try {
+            localStorage.setItem('seenAnnouncements', JSON.stringify([...seen].slice(-100)));
+        } catch (error) {
+            console.error('Could not save seen announcements:', error);
+        }
+    }, error => {
+        console.error('Could not load announcements:', error);
+    });
+}
+
+function showAnnouncementToast(announcement) {
+    document.querySelector('.announcement-toast')?.remove();
+    const toast = document.createElement('div');
+    toast.className = 'announcement-toast';
+    toast.setAttribute('role', 'status');
+    const title = document.createElement('strong');
+    title.textContent = announcement.title || 'Объявление Papa Send';
+    const body = document.createElement('span');
+    body.textContent = announcement.body || '';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Закрыть объявление');
+    close.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+    close.addEventListener('click', () => toast.remove());
+    toast.append(title, body, close);
+    document.body.appendChild(toast);
+    window.setTimeout(() => toast.remove(), 12000);
+}
+
+window.openAdminPanel = () => {
+    if (!isAppAdmin()) return alert('Нет доступа к панели администратора.');
+    openModal('modal-admin');
+    loadAdminCommunities();
+};
+
+window.adminSearchUsers = async () => {
+    if (!isAppAdmin()) return alert('Нет доступа.');
+    const nickname = normalizeNickname(el('admin-user-search')?.value);
+    const results = el('admin-user-results');
+    if (!nickname) {
+        results.replaceChildren();
+        return alert('Введите точный никнейм.');
+    }
+    results.replaceChildren();
+    try {
+        const usersQuery = query(collection(db, 'users'), where('nickname', '==', nickname), limit(10));
+        const snapshot = await getDocs(usersQuery);
+        if (snapshot.empty) {
+            const empty = document.createElement('div');
+            empty.className = 'admin-empty';
+            empty.textContent = 'Пользователь не найден.';
+            results.appendChild(empty);
+            return;
+        }
+        snapshot.docs.forEach(userDoc => {
+            const profile = userDoc.data();
+            const row = document.createElement('div');
+            row.className = 'admin-result-row';
+            const name = document.createElement('div');
+            name.className = 'admin-result-name';
+            renderName(name, '@' + (profile.nickname || 'Пользователь'), Boolean(profile.isVerify), profile.role === 'admin');
+            const verified = Boolean(profile.isVerify);
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'primary-btn';
+            button.textContent = verified ? 'Снять галочку' : 'Верифицировать';
+            button.addEventListener('click', () => adminSetVerification(userDoc.id, !verified));
+            row.append(name, button);
+            results.appendChild(row);
+        });
+    } catch (error) {
+        console.error('Could not search users:', error);
+        alert('Не удалось найти пользователя: ' + (error.message || error));
+    }
+};
+
+window.adminSetVerification = async (uid, verified) => {
+    if (!isAppAdmin()) return alert('Нет доступа.');
+    try {
+        await updateDoc(doc(db, 'users', uid), { isVerify: verified });
+        await window.adminSearchUsers();
+    } catch (error) {
+        console.error('Could not update verification:', error);
+        alert('Не удалось изменить верификацию: ' + (error.message || error));
+    }
+};
+
+window.loadAdminCommunities = async () => {
+    if (!isAppAdmin()) return alert('Нет доступа.');
+    const list = el('admin-community-list');
+    list.replaceChildren();
+    try {
+        const snapshot = await getDocs(collection(db, 'chats'));
+        const communities = snapshot.docs
+            .map(chatDoc => ({ id: chatDoc.id, ...chatDoc.data() }))
+            .filter(chat => ['group', 'channel'].includes(normalizeChatType(chat)));
+        if (!communities.length) {
+            const empty = document.createElement('div');
+            empty.className = 'admin-empty';
+            empty.textContent = 'Групп и каналов пока нет.';
+            list.appendChild(empty);
+            return;
+        }
+        communities.forEach(community => {
+            const row = document.createElement('div');
+            row.className = 'admin-result-row';
+            const name = document.createElement('span');
+            name.className = 'admin-result-name';
+            name.textContent = `${community.type === 'channel' ? '📣 Канал' : '👥 Группа'}: ${community.name || 'Без названия'}`;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'primary-btn';
+            button.textContent = 'Управлять';
+            button.addEventListener('click', () => {
+                closeAllModals();
+                window.openGroupSettings(community.id);
+            });
+            row.append(name, button);
+            list.appendChild(row);
+        });
+    } catch (error) {
+        console.error('Could not load communities:', error);
+        const failure = document.createElement('div');
+        failure.className = 'admin-empty';
+        failure.textContent = 'Не удалось загрузить список: ' + (error.message || error);
+        list.appendChild(failure);
+    }
+};
+
+window.loadAdminConversations = async () => {
+    if (!isAppAdmin()) return alert('Нет доступа.');
+    const list = el('admin-conversation-list');
+    list.replaceChildren();
+    try {
+        const snapshot = await getDocs(query(collection(db, 'chats'), orderBy('createdAt', 'desc'), limit(100)));
+        if (snapshot.empty) {
+            const empty = document.createElement('div');
+            empty.className = 'admin-empty';
+            empty.textContent = 'Чатов пока нет.';
+            list.appendChild(empty);
+            return;
+        }
+        snapshot.docs.forEach(chatDoc => {
+            const chat = chatDoc.data();
+            const type = normalizeChatType(chat);
+            const members = Array.isArray(chat.members) ? chat.members : [];
+            const otherId = type === 'dm'
+                ? (members.find(memberId => memberId !== user.uid) || members[0])
+                : null;
+            const title = type === 'dm'
+                ? (chat.nicks?.[otherId] || otherId || 'Личный чат')
+                : (chat.name || (type === 'channel' ? 'Канал' : 'Группа'));
+            const row = document.createElement('div');
+            row.className = 'admin-result-row';
+            const name = document.createElement('span');
+            name.className = 'admin-result-name';
+            name.textContent = `${type === 'channel' ? '📣' : type === 'group' ? '👥' : '💬'} ${title}`;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'primary-btn';
+            button.textContent = 'Открыть';
+            button.addEventListener('click', () => {
+                const avatar = document.createElement('div');
+                avatar.className = 'avatar';
+                setAvatarContent(
+                    avatar,
+                    type === 'dm' ? chat.avatarUrls?.[otherId] : chat.groupAvatarUrl,
+                    type === 'dm' ? (chat.emojis?.[otherId] || '👤') : (type === 'channel' ? '📣' : '👥')
+                );
+                closeAllModals();
+                window.openChat(
+                    chatDoc.id,
+                    title,
+                    avatar,
+                    Boolean(chat.verified?.[otherId]),
+                    { ...chat, type },
+                    false
+                );
+            });
+            row.append(name, button);
+            list.appendChild(row);
+        });
+    } catch (error) {
+        console.error('Could not load conversations for moderation:', error);
+        const failure = document.createElement('div');
+        failure.className = 'admin-empty';
+        failure.textContent = 'Не удалось загрузить список: ' + (error.message || error);
+        list.appendChild(failure);
+    }
+};
+
+window.publishAdminAnnouncement = async () => {
+    if (!isAppAdmin()) return alert('Нет доступа.');
+    const title = el('admin-announcement-title').value.trim();
+    const body = el('admin-announcement-body').value.trim();
+    if (!title || !body) return alert('Заполни заголовок и текст объявления.');
+    try {
+        await addDoc(collection(db, 'announcements'), {
+            title: title.substring(0, 80),
+            body: body.substring(0, 1000),
+            senderId: user.uid,
+            createdAt: serverTimestamp()
+        });
+        el('admin-announcement-title').value = '';
+        el('admin-announcement-body').value = '';
+        alert('Объявление опубликовано.');
+    } catch (error) {
+        console.error('Could not publish announcement:', error);
+        alert('Не удалось опубликовать объявление: ' + (error.message || error));
+    }
+};
 
 window.logoutUser = async () => {
     if (confirm("Вы уверены что хотите выйти?")) {
@@ -1139,9 +1472,9 @@ if (el('file-input')) {
 }
 
 async function uploadFileToCatbox(file, { allowAudio = false } = {}) {
-    const proxyUrl = localStorage.getItem('catboxProxyUrl')?.trim();
+    const proxyUrl = getConfiguredWorkerUrl();
     if (!proxyUrl) {
-        throw new Error("Сначала разверни Cloudflare Worker и сохрани его URL в настройках.");
+        throw new Error("Владелец приложения ещё не подключил сервис загрузки медиа.");
     }
     const isImage = file.type.startsWith('image/');
     const isVideo = file.type.startsWith('video/');
@@ -1216,7 +1549,8 @@ async function sendMediaMsg(url, type, fileName = '') {
         fileName: fileName,
         senderId: user.uid,
         senderNick: user.nickname,
-        senderVerified: user.isVerify || false,
+        senderVerified: Boolean(user.isVerify),
+        senderRole: isAppAdmin() ? 'admin' : 'user',
         createdAt: serverTimestamp(),
         reactions: {},
         status: 'delivered'
@@ -1323,20 +1657,7 @@ window.startDM = async () => {
     try {
         const target = await getUniqueUserByNickname(nick);
         if (!target) return alert("👤 Пользователь не найден");
-        const cid = [user.uid, target.uid].sort().join("_");
-        await setDoc(doc(db, "chats", cid), {
-            id: cid,
-            type: 'dm',
-            members: [user.uid, target.uid],
-            nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
-            emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
-            avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
-            verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
-            lastMessage: "💬 Чат открыт",
-            typing: { [user.uid]: false, [target.uid]: false },
-            pinnedMessages: [],
-            createdAt: serverTimestamp()
-        }, { merge: true });
+        await ensureDirectChat(target);
         el('search-user').value = '';
     } catch (error) {
         console.error("Could not start direct chat:", error);
@@ -1350,20 +1671,7 @@ window.startDMWithId = async (userId) => {
         const targetDoc = await getDoc(doc(db, "users", userId));
         if (!targetDoc.exists()) throw new Error("Пользователь не найден.");
         const target = { ...targetDoc.data(), uid: targetDoc.id };
-        const cid = [user.uid, target.uid].sort().join("_");
-        await setDoc(doc(db, "chats", cid), {
-            id: cid,
-            type: 'dm',
-            members: [user.uid, target.uid],
-            nicks: { [user.uid]: user.nickname, [target.uid]: target.nickname },
-            emojis: { [user.uid]: user.emoji, [target.uid]: target.emoji },
-            avatarUrls: { [user.uid]: user.avatarUrl || null, [target.uid]: target.avatarUrl || null },
-            verified: { [user.uid]: user.isVerify || false, [target.uid]: target.isVerify || false },
-            lastMessage: "💬 Чат открыт",
-            typing: { [user.uid]: false, [target.uid]: false },
-            pinnedMessages: [],
-            createdAt: serverTimestamp()
-        }, { merge: true });
+        await ensureDirectChat(target);
         closeAllModals();
     } catch (error) {
         console.error("Could not start direct chat:", error);
@@ -1391,6 +1699,7 @@ function renderChatList(chatDocs) {
             : null;
         let title = isGroup ? (chat.name || 'Группа') : (chat.nicks?.[otherId] || 'Пользователь');
         let isVerified = Boolean(chat.verified?.[otherId]);
+        let isAdmin = false;
 
         const row = document.createElement('div');
         row.className = 'chat-item';
@@ -1415,7 +1724,7 @@ function renderChatList(chatDocs) {
         const titleElement = document.createElement('div');
         titleElement.className = 'chat-item-title';
         titleElement.style.cssText = 'font-weight:600; display:flex; align-items:center; gap:5px;';
-        renderName(titleElement, title, isVerified);
+        renderName(titleElement, title, isVerified, isAdmin);
         const preview = document.createElement('div');
         preview.className = 'chat-item-preview';
         preview.textContent = chat.lastMessage || '💬 Нет сообщений';
@@ -1437,16 +1746,17 @@ function renderChatList(chatDocs) {
                     chat.nicks = { ...(chat.nicks || {}), [otherId]: title };
                 }
                 isVerified = Boolean(profile.isVerify);
+                isAdmin = profile.role === 'admin';
                 chat.verified = { ...(chat.verified || {}), [otherId]: isVerified };
                 chat.avatarUrls = { ...(chat.avatarUrls || {}), [otherId]: profile.avatarUrl || null };
                 chat.emojis = { ...(chat.emojis || {}), [otherId]: profile.emoji || '👤' };
-                renderName(titleElement, title, isVerified);
+                renderName(titleElement, title, isVerified, isAdmin);
                 setAvatarContent(avatar, profile.avatarUrl, profile.emoji);
                 statusDot.className = `status-dot ${profile.isOnline && profile.showOnlineStatus !== false ? 'dot-online' : 'dot-offline'}`;
             }, error => console.error(`Could not load chat profile ${otherId}:`, error)));
         }
 
-        row.addEventListener('click', () => openChat(chatDoc.id, title, avatar, isVerified, chat));
+        row.addEventListener('click', () => openChat(chatDoc.id, title, avatar, isVerified, chat, isAdmin));
     });
 }
 
@@ -1467,7 +1777,8 @@ function loadChats() {
     });
 }
 
-window.openChat = function(id, name, avatarSource, isV, chatData) {
+window.openChat = function(id, name, avatarSource, isV, chatData, isAdmin = false) {
+    chatData = chatData || {};
     chatData.type = normalizeChatType(chatData);
     activeChatId = id;
     unreadChats.delete(id);
@@ -1482,7 +1793,7 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
     pinnedMessages[id] = chatData.pinnedMessages || [];
     let otherId = chatData.type === 'dm' ? chatData.members.find(u => u !== user.uid) : null;
 
-    renderName(el('active-name'), name, isV);
+    renderName(el('active-name'), name, isV, isAdmin);
     el('chat-compact-menu').open = false;
     el('active-emoji').onclick = null;
     el('active-emoji').style.cursor = 'default';
@@ -1498,14 +1809,15 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
         setAvatarContent(el('active-emoji'), null, avatarSource || '👤');
     }
     el('add-member-btn').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
-    el('btn-call').classList.remove('is-hidden');
-    el('btn-voice-call').classList.remove('is-hidden');
+    el('btn-call').classList.toggle('is-hidden', !isChatMember);
+    el('btn-voice-call').classList.toggle('is-hidden', !isChatMember);
     el('btn-mute-chat').classList.remove('is-hidden');
     el('chat-compact-menu').style.display = 'block';
     updateMuteChatButton();
     el('btn-group-settings').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
     el('btn-pin').classList.toggle('is-hidden', chatData.type !== 'group' && chatData.type !== 'channel');
-    const canPost = chatData.type !== 'channel' || (chatData.admins || Object.keys(chatData.roles || {}).filter(uid => chatData.roles[uid] === 'admin')).includes(user.uid);
+    const isChatMember = Array.isArray(chatData.members) && chatData.members.includes(user.uid);
+    const canPost = isChatMember && (chatData.type !== 'channel' || isAppAdmin() || (chatData.admins || Object.keys(chatData.roles || {}).filter(uid => chatData.roles[uid] === 'admin')).includes(user.uid));
     el('input-msg').disabled = !canPost;
     el('voice-note-btn').disabled = !canPost;
     el('input-msg').closest('.input-bar').style.display = canPost ? 'flex' : 'none';
@@ -1533,7 +1845,7 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
             const isOnline = Boolean(userData.isOnline && userData.showOnlineStatus !== false);
             el('active-status-dot').className = `status-dot ${isOnline ? 'dot-online' : 'dot-offline'}`;
             el('advanced-status').innerText = isOnline ? (userData.advancedStatus || 'В сети') : 'Не в сети';
-            renderName(el('active-name'), userData.nickname || name, userData.isVerify);
+            renderName(el('active-name'), userData.nickname || name, userData.isVerify, userData.role === 'admin');
             activeChatData.nicks = { ...(activeChatData.nicks || {}), [otherId]: userData.nickname || name };
             activeChatData.verified = { ...(activeChatData.verified || {}), [otherId]: Boolean(userData.isVerify) };
             activeChatData.avatarUrls = { ...(activeChatData.avatarUrls || {}), [otherId]: userData.avatarUrl || null };
@@ -1584,9 +1896,11 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
 
             const safeText = (m.type ? 'Медиа' : (m.text || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' ').replace(/`/g, '\\`'));
             const safeNick = String(m.senderNick || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            const isChatMember = activeChatMembers.includes(user.uid);
             const actions = `<i class="fa-solid fa-reply msg-action" onclick="setReply('${mId}', '${safeText}', '${safeNick}')"></i>
-                ${isMine ? `<i class="fa-solid fa-trash msg-action" onclick="deleteMsg('${mId}')"></i><i class="fa-solid fa-pen msg-action" onclick="editMsg('${mId}')"></i>` : `<i class="fa-solid fa-share msg-action" onclick="forwardMsg('${mId}')"></i>`}
-                <i class="fa-solid fa-heart msg-action" onclick="addReaction('${mId}', '❤️')"></i>`;
+                ${(isMine || isAppAdmin()) ? `<i class="fa-solid fa-trash msg-action" onclick="deleteMsg('${mId}')"></i>` : ''}
+                ${isMine && isChatMember ? `<i class="fa-solid fa-pen msg-action" onclick="editMsg('${mId}')"></i>` : !isMine ? `<i class="fa-solid fa-share msg-action" onclick="forwardMsg('${mId}')"></i>` : ''}
+                ${isChatMember ? `<i class="fa-solid fa-heart msg-action" onclick="addReaction('${mId}', '❤️')"></i>` : ''}`;
 
              const reactionsHtml = displayReactions(m.reactions, mId);
             const statusBadge = '';
@@ -1596,7 +1910,7 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
             msgDiv.className = `message ${isMine ? 'sent' : 'received'}`;
             msgDiv.id = `m-${mId}`;
              const viewsBadge = chatData.type === 'channel' ? `<span class="message-views"><i class="fa-solid fa-eye"></i> ${m.views || 0}</span>` : '';
-             msgDiv.innerHTML = `<div class="msg-info">@${escapeHtml(m.senderNick || 'user')} ${getBadge(m.senderVerified)} ${editedBadge} ${isMine ? statusBadge : ''} ${viewsBadge}</div><div class="bubble">${replyHtml}${content}${reactionsHtml}<div style="margin-top:6px; display:flex; gap:8px; align-items:center;">${actions}</div></div>`;
+             msgDiv.innerHTML = `<div class="msg-info">@${escapeHtml(m.senderNick || 'user')} ${getBadge(m.senderVerified)} ${m.senderRole === 'admin' ? '<i class="fa-solid fa-crown admin-badge" aria-label="Администратор Papa Send" title="Администратор Papa Send"></i>' : ''} ${editedBadge} ${isMine ? statusBadge : ''} ${viewsBadge}</div><div class="bubble">${replyHtml}${content}${reactionsHtml}<div style="margin-top:6px; display:flex; gap:8px; align-items:center;">${actions}</div></div>`;
             if (m.type === "image" || m.type === "video") {
                 const slot = msgDiv.querySelector('.message-media-slot');
                 const media = { url: m.text, type: m.type };
@@ -1690,7 +2004,7 @@ window.closeChat = () => {
 window.sendMsg = async () => {
     const inp = el('input-msg');
     const txt = inp?.value.trim();
-    if (!txt || !activeChatId || (activeChatData?.type === 'channel' && !(activeChatData.admins || []).includes(user.uid))) return;
+    if (!txt || !activeChatId || !activeChatMembers.includes(user.uid) || (activeChatData?.type === 'channel' && !isAppAdmin() && !(activeChatData.admins || Object.keys(activeChatData.roles || {}).filter(uid => activeChatData.roles[uid] === 'admin')).includes(user.uid))) return;
     const chatId = activeChatId;
     if (inp) inp.value = '';
     inp.style.height = '44px';
@@ -1712,7 +2026,8 @@ window.sendMsg = async () => {
             text: txt, 
             senderId: user.uid, 
             senderNick: user.nickname, 
-            senderVerified: user.isVerify || false, 
+            senderVerified: Boolean(user.isVerify),
+            senderRole: isAppAdmin() ? 'admin' : 'user',
             createdAt: serverTimestamp(),
             reactions: {},
             status: 'delivered'
@@ -1862,6 +2177,11 @@ function openMessageSheet(mId, message) {
     const sheet = el('message-action-sheet');
     if (!sheet) return;
     el('sheet-message-preview').textContent = message.type === 'voice' ? '🎙️ Голосовое сообщение' : (message.text || 'Медиа').substring(0, 80);
+    const isMine = message.senderId === user?.uid;
+    const isChatMember = activeChatMembers.includes(user?.uid);
+    sheet.querySelector('[data-action="edit"]').classList.toggle('is-hidden', !isMine);
+    sheet.querySelector('[data-action="delete"]').classList.toggle('is-hidden', !isMine && !isAppAdmin());
+    sheet.querySelector('[data-action="pin"]').classList.toggle('is-hidden', !isChatMember);
     sheet.classList.add('open');
     sheet.setAttribute('aria-hidden', 'false');
 }
@@ -1921,6 +2241,9 @@ async function setupLocalMedia() {
 window.startCall = async () => {
     if (!activeChatId || currentCallRoom) return;
     const roomId = activeChatId;
+    if (!activeChatMembers.includes(user.uid)) {
+        return alert('Для звонка нужно состоять в чате.');
+    }
     const members = [...new Set([...activeChatMembers, user.uid])];
     if (members.length < 2) {
         alert('В этом чате пока нет другого участника для звонка.');
@@ -2009,6 +2332,7 @@ window.answerCall = async () => {
             remoteAudio.muted = false;
             setCallConnectionStatus('connecting', 'voice');
             window.startVoiceCallTimer();
+            await joinVoiceCallRoom(activeCallId);
             await setupVoiceCall(activeCallId, currentCallMembers);
         } else {
             await joinCallRoom(activeCallId);
@@ -2069,7 +2393,7 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
     if (peers[peerUid]) return;
 
     try {
-        const pc = new RTCPeerConnection(getRtcConfiguration());
+        const pc = new RTCPeerConnection(await getRtcConfiguration());
         peers[peerUid] = pc;
         peerListeners[peerUid] = [];
         monitorCallConnection(pc);
@@ -2218,12 +2542,6 @@ window.endCall = async () => {
     ]));
 
     if (roomId) {
-        try {
-            await remove(ref(rtdb, `calls/${roomId}/participants/${user.uid}`));
-        } catch (err) {
-            console.error("Error removing participant:", err);
-        }
-
         for (const peerUid of peerIds) {
             try {
                 await Promise.all([
@@ -2233,6 +2551,12 @@ window.endCall = async () => {
             } catch (err) {
                 console.error("Error removing signals:", err);
             }
+        }
+
+        try {
+            await remove(ref(rtdb, `calls/${roomId}/participants/${user.uid}`));
+        } catch (err) {
+            console.error("Error removing participant:", err);
         }
     }
 
@@ -2278,6 +2602,9 @@ window.endCall = async () => {
 window.startVoiceCall = async () => {
     if (!activeChatId || currentCallRoom) return;
     const roomId = activeChatId;
+    if (!activeChatMembers.includes(user.uid)) {
+        return alert('Для звонка нужно состоять в чате.');
+    }
     const members = [...new Set([...activeChatMembers, user.uid])];
     if (members.length < 2) {
         alert('В этом чате пока нет другого участника для звонка.');
@@ -2300,12 +2627,16 @@ window.startVoiceCall = async () => {
 
         const chat = chatData || (await getDoc(doc(db, "chats", roomId))).data();
         if (!chat) throw new Error("Чат не найден");
+        if (!Array.isArray(chat.members) || !chat.members.includes(user.uid)) {
+            throw new Error("Вы не состоите в чате этого звонка");
+        }
         const otherId = members.find(id => id !== user.uid);
         if (!chat) throw new Error("Чат не найден");
         const chatName = chat.type === 'dm' ? (chat.nicks?.[otherId] || 'Пользователь') : (chat.name || 'Группа');
 
         el('voice-caller-name').innerText = '@' + chatName;
 
+        await joinVoiceCallRoom(activeCallId);
         await Promise.all(members.filter(memberId => memberId !== user.uid).map(memberId =>
             set(ref(rtdb, `voice_ringing/${memberId}`), {
                     roomId,
@@ -2347,11 +2678,17 @@ async function setupVoiceCall(roomId = currentCallRoom, members = currentCallMem
     });
 }
 
+async function joinVoiceCallRoom(callId) {
+    const participantRef = ref(rtdb, `voice_calls/${callId}/participants/${user.uid}`);
+    await set(participantRef, true);
+    await onDisconnect(participantRef).remove();
+}
+
 async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
     if (peers[peerId]) return;
 
     try {
-        const pc = new RTCPeerConnection(getRtcConfiguration());
+        const pc = new RTCPeerConnection(await getRtcConfiguration());
         peers[peerId] = pc;
         peerListeners[peerId] = [];
         monitorCallConnection(pc);
@@ -2517,6 +2854,11 @@ window.endVoiceCall = async () => {
                 console.error("Error removing voice signals:", err);
             }
         }
+        try {
+            await remove(ref(rtdb, `voice_calls/${roomId}/participants/${user.uid}`));
+        } catch (err) {
+            console.error("Error removing voice participant:", err);
+        }
     }
 
     await Promise.all(currentCallMembers.filter(memberId => memberId !== user.uid).map(memberId =>
@@ -2629,7 +2971,7 @@ window.stopScreenShare = async () => {
 // === PROFILE ===
 window.openProfile = () => {
     openModal('modal-profile');
-    if (el('profile-nick')) el('profile-nick').innerText = "@" + (user?.nickname || '');
+    if (el('profile-nick')) renderName(el('profile-nick'), '@' + (user?.nickname || ''), Boolean(user?.isVerify), isAppAdmin());
     if (el('profile-bio')) el('profile-bio').value = user?.bio || '';
     const avatarContainer = el('profile-avatar-view');
     if (avatarContainer) {
@@ -2688,7 +3030,7 @@ window.openUserProfile = async (userId) => {
 
         selectedUserProfile = userData;
 
-        el('profile-user-nick').textContent = "@" + (userData.nickname || 'Пользователь');
+        renderName(el('profile-user-nick'), '@' + (userData.nickname || 'Пользователь'), Boolean(userData.isVerify), userData.role === 'admin');
         const isOnline = Boolean(userData.isOnline && userData.showOnlineStatus !== false);
         el('profile-status-text').textContent = isOnline ? "В сети" : "Не в сети";
         el('profile-user-bio').innerText = userData.bio || '';
@@ -2728,26 +3070,13 @@ window.toggleBlockSelectedUser = () => {
 
 window.startDMWithNick = async () => {
     if (!selectedUserProfile) return;
-    const cid = [user.uid, selectedUserProfile.uid].sort().join("_");
-    await setDoc(doc(db, "chats", cid), {
-        id: cid,
-        type: 'dm',
-        members: [user.uid, selectedUserProfile.uid],
-        nicks: { [user.uid]: user.nickname, [selectedUserProfile.uid]: selectedUserProfile.nickname },
-        emojis: { [user.uid]: user.emoji, [selectedUserProfile.uid]: selectedUserProfile.emoji },
-        avatarUrls: { [user.uid]: user.avatarUrl || null, [selectedUserProfile.uid]: selectedUserProfile.avatarUrl || null },
-        verified: { [user.uid]: user.isVerify || false, [selectedUserProfile.uid]: selectedUserProfile.isVerify || false },
-        lastMessage: "💬 Чат открыт",
-        typing: { [user.uid]: false, [selectedUserProfile.uid]: false },
-        pinnedMessages: [],
-        createdAt: serverTimestamp()
-    }, { merge: true });
+    await ensureDirectChat(selectedUserProfile);
     closeAllModals();
 };
 
 window.startCallWithNick = async () => {
     if (!selectedUserProfile) return;
-    const cid = [user.uid, selectedUserProfile.uid].sort().join("_");
+    const cid = await ensureDirectChat(selectedUserProfile);
     activeChatId = cid;
     activeChatMembers = [user.uid, selectedUserProfile.uid];
     closeAllModals();
@@ -2755,30 +3084,44 @@ window.startCallWithNick = async () => {
 };
 
 window.startCallWithId = async (userId) => {
-    const cid = [user.uid, userId].sort().join("_");
-    activeChatId = cid;
-    activeChatMembers = [user.uid, userId];
-    closeAllModals();
-    await startCall();
+    try {
+        const targetDoc = await getDoc(doc(db, 'users', userId));
+        if (!targetDoc.exists()) throw new Error('Пользователь не найден.');
+        const target = { ...targetDoc.data(), uid: targetDoc.id };
+        const cid = await ensureDirectChat(target);
+        activeChatId = cid;
+        activeChatMembers = [user.uid, userId];
+        closeAllModals();
+        await startCall();
+    } catch (error) {
+        console.error('Could not start call:', error);
+        alert(error.message || 'Не удалось начать звонок.');
+    }
 };
 
 // === GROUPS ===
 window.confirmCreateGroup = async () => {
     const name = el('new-group-name').value.trim();
-    if (!name) return;
-    await addDoc(collection(db, "chats"), { 
-        name, 
-        type: 'group', 
-        members: [user.uid], 
-        lastMessage: "👥 Группа создана", 
-        typing: {}, 
-        emoji: "👥",
-        pinnedMessages: [],
-        roles: { [user.uid]: 'admin' },
-        createdAt: serverTimestamp()
-    });
-    el('new-group-name').value = '';
-    closeAllModals();
+    if (!name) return alert('Введите название группы.');
+    if (name.length > 80) return alert('Название группы не должно превышать 80 символов.');
+    try {
+        await addDoc(collection(db, "chats"), {
+            name,
+            type: 'group',
+            members: [user.uid],
+            lastMessage: "👥 Группа создана",
+            typing: {},
+            emoji: "👥",
+            pinnedMessages: [],
+            roles: { [user.uid]: 'admin' },
+            createdAt: serverTimestamp()
+        });
+        el('new-group-name').value = '';
+        closeAllModals();
+    } catch (error) {
+        console.error('Could not create group:', error);
+        alert('Не удалось создать группу: ' + (error.message || error));
+    }
 };
 
 window.confirmCreateChannel = async () => {
@@ -2813,12 +3156,12 @@ window.toggleMuteChat = () => {
 window.confirmAddMember = async () => {
     const nick = normalizeNickname(el('member-nick')?.value);
     const role = el('member-role')?.value || 'member';
-    if (!activeChatId || !nick) return;
+    if (!activeGroupId || !nick) return;
     try {
         const member = await getUniqueUserByNickname(nick);
         if (!member) return alert("Пользователь не найден.");
         const memberId = member.uid;
-        await updateDoc(doc(db, "chats", activeChatId), {
+        await updateDoc(doc(db, "chats", activeGroupId), {
             members: arrayUnion(memberId),
             [`roles.${memberId}`]: role
         });
@@ -2880,18 +3223,21 @@ window.openGroupSettings = async (groupId) => {
         openModal('modal-group-settings');
     } catch (e) {
         console.error("Error loading group settings:", e);
+        alert('Не удалось открыть настройки группы/канала: ' + (e.message || e));
     }
 };
 
 window.updateGroupName = async () => {
     const name = el('group-name-input').value.trim();
     if (!name || !activeGroupId) return alert('❌ Введите название');
+    if (name.length > 80) return alert('Название не должно превышать 80 символов.');
 
     try {
         await updateDoc(doc(db, "chats", activeGroupId), { name });
         alert('✅ Название обновлено!');
     } catch (e) {
-        console.error(e);
+        console.error('Could not update community name:', e);
+        alert('Не удалось изменить название: ' + (e.message || e));
     }
 };
 
@@ -2936,11 +3282,20 @@ window.removeMember = async (memberId) => {
 window.deleteGroup = async () => {
     if (!confirm('⚠️ Удалить группу? Это необратимо!') || !activeGroupId) return;
     try {
+        const messagesRef = collection(db, `chats/${activeGroupId}/messages`);
+        while (true) {
+            const messages = await getDocs(query(messagesRef, limit(450)));
+            if (messages.empty) break;
+            const batch = writeBatch(db);
+            messages.docs.forEach(message => batch.delete(message.ref));
+            await batch.commit();
+        }
         await deleteDoc(doc(db, "chats", activeGroupId));
         closeAllModals();
-        alert('✅ Группа удалена!');
+        alert('✅ Группа/канал и его сообщения удалены!');
     } catch (e) {
-        console.error(e);
+        console.error('Could not delete community:', e);
+        alert('Не удалось удалить группу/канал: ' + (e.message || e));
     }
 };
 
@@ -2953,9 +3308,6 @@ function refreshSettingsControls() {
         onlineVisibility: el('online-visibility-setting'),
         messageSize: el('message-size-setting'),
         catboxProxyUrl: el('catbox-proxy-url'),
-        turnUrls: el('turn-server-urls'),
-        turnUsername: el('turn-server-username'),
-        turnCredential: el('turn-server-credential'),
         settingsAvatar: el('settings-avatar'),
         settingsNick: el('settings-nick')
     };
@@ -2968,10 +3320,7 @@ function refreshSettingsControls() {
         controls.messageSize.value = localStorage.getItem('messageTextSize') || '14px';
         document.documentElement.style.setProperty('--message-font-size', controls.messageSize.value);
     }
-    if (controls.catboxProxyUrl) controls.catboxProxyUrl.value = localStorage.getItem('catboxProxyUrl') || '';
-    if (controls.turnUrls) controls.turnUrls.value = localStorage.getItem('turnServerUrls') || '';
-    if (controls.turnUsername) controls.turnUsername.value = localStorage.getItem('turnServerUsername') || '';
-    if (controls.turnCredential) controls.turnCredential.value = localStorage.getItem('turnServerCredential') || '';
+    if (controls.catboxProxyUrl) controls.catboxProxyUrl.value = getConfiguredWorkerUrl();
     if (controls.settingsAvatar && user) controls.settingsAvatar.innerHTML = getAvatarHtml(user);
     if (controls.settingsNick && user) controls.settingsNick.innerText = '@' + (user.nickname || 'user');
 }
@@ -3036,41 +3385,14 @@ window.toggleOnlineVisibility = async (enabled) => {
     refreshSettingsControls();
 };
 
-window.saveCallNetworkSettings = () => {
-    const rawUrls = el('turn-server-urls')?.value.trim() || '';
-    const username = el('turn-server-username')?.value.trim() || '';
-    const credential = el('turn-server-credential')?.value || '';
-    const urls = rawUrls.split(/[\n,]+/).map(url => url.trim()).filter(Boolean);
-
-    for (const url of urls) {
-        if (!/^turns?:/i.test(url)) {
-            alert('TURN-адрес должен начинаться с turn: или turns:.');
-            return;
-        }
-        try {
-            const parsed = new URL(url.replace(/^turns?:/i, 'https:'));
-            if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.hash) {
-                throw new Error('Invalid TURN URL');
-            }
-        } catch (error) {
-            alert(`Некорректный TURN-адрес: ${url}`);
-            return;
-        }
-    }
-
-    if (urls.length && (!username || !credential)) {
-        alert('Для TURN-сервера укажи имя пользователя и пароль.');
-        return;
-    }
-
-    localStorage.setItem('turnServerUrls', urls.join('\n'));
-    localStorage.setItem('turnServerUsername', username);
-    localStorage.setItem('turnServerCredential', credential);
-    alert('Настройки звонков сохранены. Новые звонки будут использовать их.');
-};
-
 window.saveCatboxProxySettings = () => {
     const proxyUrl = el('catbox-proxy-url')?.value.trim() || '';
+    if (!proxyUrl) {
+        localStorage.removeItem('catboxProxyUrl');
+        refreshSettingsControls();
+        alert('Локальный адрес очищен. Будет использоваться настройка приложения.');
+        return;
+    }
     let endpoint;
     try {
         endpoint = new URL(proxyUrl);
@@ -3305,16 +3627,13 @@ window.debugChats = async () => {
     console.warn("No authenticated user (user.uid is missing)");
   }
   try {
-    const allSnap = await getDocs(collection(db, "chats"));
-    console.log("[debug] all chats count:", allSnap.size);
-    allSnap.forEach(d => console.log("chat:", d.id, d.data()));
-
-    if (user?.uid) {
-      const q = query(collection(db, "chats"), where("members", "array-contains", user.uid));
-      const snap = await getDocs(q);
-      console.log("[debug] filtered chats count:", snap.size);
-      snap.forEach(d => console.log("filtered chat:", d.id, d.data()));
-    }
+    if (!user?.uid) return;
+    const chatsQuery = isAppAdmin()
+      ? collection(db, "chats")
+      : query(collection(db, "chats"), where("members", "array-contains", user.uid));
+    const snapshot = await getDocs(chatsQuery);
+    console.log("[debug] visible chats count:", snapshot.size);
+    snapshot.forEach(chat => console.log("chat:", chat.id, chat.data()));
   } catch (err) {
     console.error("[debugChats] error:", err);
   }

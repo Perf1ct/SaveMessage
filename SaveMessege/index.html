@@ -87,7 +87,7 @@
     <div id="modal-group" class="modal-overlay">
         <div class="modal-box">
             <h3 style="font-size:17px; margin-bottom:10px;">Новая группа</h3>
-            <input type="text" id="new-group-name" class="auth-input" placeholder="Название группы" />
+            <input type="text" id="new-group-name" class="auth-input" placeholder="Название группы" maxlength="80" />
             <button class="primary-btn" onclick="confirmCreateGroup()">Создать</button>
             <button class="primary-btn" style="background:transparent; color:var(--text-main);" onclick="closeAllModals()">Отмена</button>
         </div>
@@ -238,33 +238,74 @@
                 </button>
             </section>
 
-            <section class="settings-section">
-                <h3>Сеть звонков</h3>
-                <p class="settings-help">Если звонки не соединяются между разными сетями, нужен TURN-сервер. Получи адрес и учётные данные у TURN-провайдера. Значения сохраняются только в этом браузере; пароль хранится в localStorage.</p>
-                <label class="settings-field">TURN URL (можно несколько, через запятую или с новой строки)
-                    <textarea id="turn-server-urls" class="auth-input" rows="2" autocomplete="off" placeholder="turn:turn.example.com:3478?transport=udp"></textarea>
+            <details class="settings-section service-setup-guide">
+                <summary>Техническая настройка — только владельцу приложения</summary>
+                <p class="settings-help">Обычному пользователю ничего здесь настраивать не нужно: регистрация, чаты и сообщения работают без этого. Владелец разворачивает Worker один раз, чтобы включить загрузку медиа и более надёжные звонки для всех пользователей.</p>
+                <ol class="setup-steps">
+                    <li>Владелец проекта устанавливает Node.js LTS, создаёт аккаунт Cloudflare и открывает терминал в папке проекта.</li>
+                    <li>Выполняет <code>npx wrangler login</code>, затем <code>npx wrangler deploy</code>. Worker обслуживает медиа и выдачу временных TURN-учётных данных.</li>
+                    <li>Для надёжных звонков владелец подключает TURN-провайдера с поддержкой Coturn REST shared-secret. В <code>wrangler.jsonc</code> указывает <code>TURN_SERVER_URLS</code>, например <code>turn:turn.example.com:3478?transport=udp</code>. Общий секрет задаёт и у TURN-провайдера, и в Worker командой <code>npx wrangler secret put TURN_SHARED_SECRET</code>, затем повторно выполняет <code>npx wrangler deploy</code>. Секрет не добавляется во фронтенд.</li>
+                    <li>Копирует адрес Worker из Cloudflare, вставляет его в <code>app-config.js</code> в поле <code>workerUrl</code> и публикует фронтенд заново. После этого все пользователи автоматически используют общую настройку — вводить URL в своём аккаунте не нужно.</li>
+                    <li>Для локальной проверки можно сохранить URL ниже. Такой override действует только в этом браузере и обычным пользователям не нужен.</li>
+                </ol>
+                <p class="settings-help">Чтобы включить админ-панель только для своего аккаунта: сначала зарегистрируйся, затем в Firebase Console открой Firestore → <code>users</code> → документ с UID своего аккаунта и добавь поле <code>role</code> типа string со значением <code>admin</code>. После этого выйди и войди снова. Клиенты не могут назначать себе эту роль; админ-панель управляет только Papa Send и не даёт доступ к Firebase или Cloudflare.</p>
+                <p class="settings-help">TURN-провайдер может быть платным. Без него звонки иногда работают напрямую, но через некоторые роутеры и мобильные сети соединение не гарантируется. Медиа загружается на Catbox по публичной ссылке — не отправляй туда личные или чувствительные файлы.</p>
+                <label class="settings-field">URL Cloudflare Worker для этого браузера
+                    <input id="catbox-proxy-url" class="auth-input" autocomplete="url" inputmode="url" placeholder="https://ventaband-catbox-proxy.ACCOUNT.workers.dev" />
                 </label>
-                <label class="settings-field">Имя пользователя TURN
-                    <input id="turn-server-username" class="auth-input" autocomplete="off" />
-                </label>
-                <label class="settings-field">Пароль TURN
-                    <input id="turn-server-credential" class="auth-input" type="password" autocomplete="new-password" />
-                </label>
-                <button class="primary-btn" type="button" onclick="saveCallNetworkSettings()">Сохранить настройки звонков</button>
-            </section>
-
-            <section class="settings-section">
-                <h3>Хранилище медиа</h3>
-                <p class="settings-help">Catbox хранит фото, GIF, видео, голосовые сообщения и аватары по публичным ссылкам. Для загрузки браузеру нужен бесплатный Cloudflare Worker-прокси. Вставь URL Worker после его развёртывания. Не отправляй личные или чувствительные файлы. Максимальный размер — 95 MB, аватара — 10 MB.</p>
-                <label class="settings-field">URL Cloudflare Worker
-                    <input id="catbox-proxy-url" class="auth-input" autocomplete="url" inputmode="url" placeholder="https://ventaband-catbox-proxy.аккаунт.workers.dev" />
-                </label>
-                <button class="primary-btn" type="button" onclick="saveCatboxProxySettings()">Сохранить URL прокси</button>
-            </section>
+                <button class="primary-btn" type="button" onclick="saveCatboxProxySettings()">Сохранить локально</button>
+            </details>
 
             <button class="primary-btn settings-logout" type="button" onclick="logoutUser()">
                 <i class="fa-solid fa-sign-out-alt"></i> Выйти
             </button>
+        </div>
+    </div>
+
+    <div id="modal-admin" class="modal-overlay settings-overlay">
+        <div class="modal-box settings-page admin-page" role="dialog" aria-labelledby="admin-title">
+            <header class="settings-page-header">
+                <button class="settings-back-btn" type="button" onclick="closeAllModals()" aria-label="Закрыть панель администратора">
+                    <i class="fa-solid fa-arrow-left"></i>
+                </button>
+                <h2 id="admin-title"><i class="fa-solid fa-crown admin-badge"></i> Панель администратора</h2>
+            </header>
+            <p class="settings-help">Управление Papa Send. Роль выдаётся владельцем вручную в Firebase Console; права Firebase и Cloudflare эта панель не предоставляет.</p>
+
+            <section class="settings-section">
+                <h3>Верификация пользователей</h3>
+                <div class="admin-search-row">
+                    <input id="admin-user-search" class="auth-input" maxlength="40" placeholder="Точный никнейм пользователя" />
+                    <button class="primary-btn" type="button" onclick="adminSearchUsers()" aria-label="Найти пользователя"><i class="fa-solid fa-magnifying-glass"></i></button>
+                </div>
+                <div id="admin-user-results" class="admin-results"></div>
+            </section>
+
+            <section class="settings-section">
+                <h3>Группы и каналы</h3>
+                <button class="setting-item" type="button" onclick="loadAdminCommunities()">
+                    <span><i class="fa-solid fa-rotate"></i> Обновить список</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+                <div id="admin-community-list" class="admin-results"></div>
+            </section>
+
+            <section class="settings-section">
+                <h3>Модерация сообщений</h3>
+                <p class="settings-help">Открой чат, чтобы просматривать сообщения и удалять сообщения пользователей.</p>
+                <button class="setting-item" type="button" onclick="loadAdminConversations()">
+                    <span><i class="fa-solid fa-comments"></i> Показать чаты</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+                <div id="admin-conversation-list" class="admin-results"></div>
+            </section>
+
+            <section class="settings-section">
+                <h3>Объявление всем</h3>
+                <input id="admin-announcement-title" class="auth-input" maxlength="80" placeholder="Заголовок" />
+                <textarea id="admin-announcement-body" class="auth-input" maxlength="1000" placeholder="Текст объявления"></textarea>
+                <button class="primary-btn" type="button" onclick="publishAdminAnnouncement()">
+                    <i class="fa-solid fa-bullhorn"></i> Опубликовать
+                </button>
+            </section>
         </div>
     </div>
 
@@ -412,6 +453,7 @@
                                 <button class="compact-menu-item" type="button" onclick="openModal('modal-channel')"><i class="fa-solid fa-bullhorn"></i> Создать канал</button>
                                 <button class="compact-menu-item" type="button" onclick="openModal('modal-contacts')"><i class="fa-solid fa-address-book"></i> Контакты</button>
                                 <button class="compact-menu-item" type="button" onclick="openModal('modal-search')"><i class="fa-solid fa-magnifying-glass"></i> Поиск</button>
+                                <button class="compact-menu-item is-hidden" id="admin-panel-button" type="button" onclick="openAdminPanel()"><i class="fa-solid fa-crown"></i> Панель администратора</button>
                                 <button class="compact-menu-item" type="button" onclick="openSettings()"><i class="fa-solid fa-sliders"></i> Настройки</button>
                             </div>
                         </details>
@@ -509,6 +551,7 @@
     <!-- Remote audio element for voice calls (fixed autoplay handling) -->
     <audio id="remote-audio" autoplay playsinline></audio>
 
+    <script src="app-config.js"></script>
     <script type="module" src="script.js"></script>
 </body>
 </html>

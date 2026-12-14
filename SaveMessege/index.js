@@ -3,15 +3,15 @@ const CATBOX_API_URL = 'https://catbox.moe/user/api.php';
 const FIREBASE_LOOKUP_URL = 'https://identitytoolkit.googleapis.com/v1/accounts:lookup';
 const encoder = new TextEncoder();
 
-function response(body, status = 200) {
+function response(body, status = 200, contentType = 'text/plain; charset=utf-8') {
     return new Response(status === 204 ? null : body, {
         status,
         headers: {
             'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'POST, OPTIONS',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-File-Size',
             'Access-Control-Max-Age': '86400',
-            'Content-Type': 'text/plain; charset=utf-8'
+            'Content-Type': contentType
         }
     });
 }
@@ -88,13 +88,68 @@ function createCatboxMultipartStream(fileStream, fileSize, mimeType, fileName) {
     return { body, contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
+async function createTurnCredentials(uid, sharedSecret) {
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const username = `${expiresAt}:${uid}`;
+    const key = await crypto.subtle.importKey(
+        'raw',
+        encoder.encode(sharedSecret),
+        { name: 'HMAC', hash: 'SHA-1' },
+        false,
+        ['sign']
+    );
+    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(username)));
+    return {
+        username,
+        credential: btoa(String.fromCharCode(...signature)),
+        expiresAt
+    };
+}
+
 export default {
     async fetch(request, env) {
         if (request.method === 'OPTIONS') return response('', 204);
-        if (request.method !== 'POST') return response('Method not allowed.', 405);
 
         const requestUrl = new URL(request.url);
+        if (requestUrl.pathname === '/turn-credentials') {
+            if (request.method !== 'GET') return response('Method not allowed.', 405);
+
+            let uid;
+            try {
+                uid = await getFirebaseUid(request, env.FIREBASE_API_KEY);
+            } catch (error) {
+                console.error('Firebase token verification failed:', error);
+                return response('Could not verify the Firebase sign-in. Try again.', 502);
+            }
+            if (!uid) return response('Sign in to Papa Send before requesting call credentials.', 401);
+
+            try {
+                const rateLimit = await env.TURN_LIMITER.limit({ key: uid });
+                if (!rateLimit.success) return response('Call setup limit reached. Try again shortly.', 429);
+            } catch (error) {
+                console.error('Call rate-limit check failed:', error);
+                return response('Call service is temporarily unavailable.', 503);
+            }
+
+            const urls = (env.TURN_SERVER_URLS || '')
+                .split(/[\n,]+/)
+                .map(url => url.trim())
+                .filter(url => /^turns?:[^\s]+$/i.test(url));
+            if (!urls.length || !env.TURN_SHARED_SECRET) {
+                return response(JSON.stringify({ urls: [] }), 200, 'application/json; charset=utf-8');
+            }
+
+            try {
+                const credentials = await createTurnCredentials(uid, env.TURN_SHARED_SECRET);
+                return response(JSON.stringify({ urls, ...credentials }), 200, 'application/json; charset=utf-8');
+            } catch (error) {
+                console.error('Could not create TURN credentials:', error);
+                return response('Call service is temporarily unavailable.', 503);
+            }
+        }
+
         if (requestUrl.pathname !== '/') return response('Not found.', 404);
+        if (request.method !== 'POST') return response('Method not allowed.', 405);
 
         const mimeType = (request.headers.get('Content-Type') || '').split(';', 1)[0].trim().toLowerCase();
         if (!/^(image|video|audio)\/[a-z0-9.+-]+$/i.test(mimeType)) {
