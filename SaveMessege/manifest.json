@@ -1,7 +1,7 @@
 {
-  "name": "VentaBand PapaPerfect",
-  "short_name": "VentaBand",
-  "description": "VentaBand",
+  "name": "Papa Send",
+  "short_name": "Papa Send",
+  "description": "Papa Send",
   "start_url": "index.html",
   "display": "standalone",
   "background_color": "#0f172a",

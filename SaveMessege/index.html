@@ -6,7 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0f172a" />
-    <title>VentaBand | Pro</title>
+    <title>Papa Send</title>
     <link rel="manifest" href="manifest.json" />
     <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/5968/5968756.png" />
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet" />
@@ -20,7 +20,7 @@
     <!-- AUTH SCREEN -->
     <div id="auth-screen" class="modal-overlay" style="display:flex;">
         <div class="modal-box">
-            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">VentaBand Pro</h2>
+            <h2 id="auth-title" style="margin-bottom:15px; font-size:20px;">Papa Send</h2>
             <input type="text" id="reg-nick" class="auth-input" placeholder="Никнейм (только буквы/цифры)" style="display:none" />
             <input type="email" id="auth-email" class="auth-input" placeholder="Email" />
             <input type="password" id="auth-pass" class="auth-input" placeholder="Пароль" />
@@ -239,6 +239,21 @@
             </section>
 
             <section class="settings-section">
+                <h3>Сеть звонков</h3>
+                <p class="settings-help">Если звонки не соединяются между разными сетями, нужен TURN-сервер. Получи адрес и учётные данные у TURN-провайдера. Значения сохраняются только в этом браузере; пароль хранится в localStorage.</p>
+                <label class="settings-field">TURN URL (можно несколько, через запятую или с новой строки)
+                    <textarea id="turn-server-urls" class="auth-input" rows="2" autocomplete="off" placeholder="turn:turn.example.com:3478?transport=udp"></textarea>
+                </label>
+                <label class="settings-field">Имя пользователя TURN
+                    <input id="turn-server-username" class="auth-input" autocomplete="off" />
+                </label>
+                <label class="settings-field">Пароль TURN
+                    <input id="turn-server-credential" class="auth-input" type="password" autocomplete="new-password" />
+                </label>
+                <button class="primary-btn" type="button" onclick="saveCallNetworkSettings()">Сохранить настройки звонков</button>
+            </section>
+
+            <section class="settings-section">
                 <h3>Хранилище медиа</h3>
                 <p class="settings-help">Catbox хранит фото, GIF, видео, голосовые сообщения и аватары по публичным ссылкам. Для загрузки браузеру нужен бесплатный Cloudflare Worker-прокси. Вставь URL Worker после его развёртывания. Не отправляй личные или чувствительные файлы. Максимальный размер — 95 MB, аватара — 10 MB.</p>
                 <label class="settings-field">URL Cloudflare Worker
@@ -326,6 +341,7 @@
 
     <!-- VIDEO CALL SCREEN WITH EFFECTS -->
     <div id="call-screen" class="call-screen">
+        <div class="call-connection-status" id="video-call-status" role="status">Подключение...</div>
         <div class="video-effects-panel" id="video-effects-panel">
             <button class="effect-btn" onclick="applyBackgroundBlur()" title="Размыть фон">
                 <i class="fa-solid fa-water"></i>
@@ -365,6 +381,7 @@
             <div class="voice-caller-avatar">👤</div>
             <h2 id="voice-caller-name">@Nick</h2>
             <div class="call-timer" id="call-timer">00:00</div>
+            <div class="call-connection-status" id="voice-call-status" role="status">Подключение...</div>
         </div>
         <div class="call-controls voice-controls">
             <button class="call-btn" id="voice-btn-mic" onclick="toggleVoiceMic()">
@@ -384,7 +401,7 @@
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-header">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:8px;">
-                    <h2 style="font-size:19px;">VentaBand</h2>
+                    <h2 style="font-size:19px;">Papa Send</h2>
                     <div class="sidebar-header-actions">
                         <details class="compact-menu sidebar-compact-menu">
                             <summary class="header-icon-btn" aria-label="Дополнительные действия" title="Дополнительные действия">
@@ -461,7 +478,7 @@
                 <button class="primary-btn icon-btn" title="Файл" onclick="document.getElementById('file-input').click()">
                     <i class="fa-solid fa-paperclip"></i>
                 </button>
-                <input type="text" id="input-msg" class="msg-input" placeholder="Сообщение..." />
+                <textarea id="input-msg" class="msg-input" rows="1" placeholder="Сообщение..." aria-label="Сообщение"></textarea>
                 <button class="primary-btn icon-btn voice-note-btn" id="voice-note-btn" title="Голосовое сообщение" aria-label="Голосовое сообщение">
                     <i class="fa-solid fa-microphone"></i>
                 </button>

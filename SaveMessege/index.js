@@ -35,7 +35,7 @@ async function getFirebaseUid(request, apiKey) {
 }
 
 function createCatboxMultipartStream(fileStream, fileSize, mimeType, fileName) {
-    const boundary = `----VentaBand${crypto.randomUUID().replace(/-/g, '')}`;
+    const boundary = `----PapaSend${crypto.randomUUID().replace(/-/g, '')}`;
     const prefix = encoder.encode(
         `--${boundary}\r\n` +
         'Content-Disposition: form-data; name="reqtype"\r\n\r\n' +
@@ -129,7 +129,7 @@ export default {
             console.error('Firebase token verification failed:', error);
             return response('Could not verify the Firebase sign-in. Try again.', 502);
         }
-        if (!uid) return response('Sign in to VentaBand before uploading.', 401);
+        if (!uid) return response('Sign in to Papa Send before uploading.', 401);
 
         try {
             const rateLimit = await env.UPLOAD_LIMITER.limit({ key: uid });

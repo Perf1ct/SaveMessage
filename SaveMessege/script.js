@@ -92,12 +92,100 @@ let deferredMedia = new Map();
 let notificationChatData = [];
 let notificationListeners = new Map();
 let chatListUserUnsubs = [];
+let activeCallId = null;
+let incomingCallId = null;
+
+function normalizeChatType(chat) {
+    if (!chat) return 'dm';
+    if (chat.type === 'channel') return 'channel';
+    if (chat.type === 'group') return 'group';
+    if (['direct', 'private', 'personal', '1to1'].includes(chat.type)) return 'dm';
+    return chat.type === 'dm' ? 'dm' : 'dm';
+}
+
+function createCallId() {
+    return typeof crypto?.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function getRtcConfiguration() {
+    const iceServers = [
+        { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
+    ];
+    const turnUrls = (localStorage.getItem('turnServerUrls') || '')
+        .split(/[\n,]+/)
+        .map(url => url.trim())
+        .filter(Boolean);
+    if (turnUrls.length) {
+        iceServers.push({
+            urls: turnUrls,
+            username: localStorage.getItem('turnServerUsername') || '',
+            credential: localStorage.getItem('turnServerCredential') || ''
+        });
+    }
+    return { iceServers, iceCandidatePoolSize: 10 };
+}
+
+function setCallConnectionStatus(state, type = voiceCallActive ? 'voice' : 'video') {
+    const status = el(type === 'voice' ? 'voice-call-status' : 'video-call-status');
+    if (!status) return;
+    const messages = {
+        new: 'Ожидание соединения...',
+        connecting: 'Соединение...',
+        connected: 'Звонок соединён',
+        disconnected: 'Связь прервана, пытаемся восстановить...',
+        failed: 'Не удалось соединиться. Проверьте TURN-настройки.',
+        closed: 'Звонок завершён'
+    };
+    status.textContent = messages[state] || 'Соединение...';
+}
+
+function monitorCallConnection(pc) {
+    pc.addEventListener('connectionstatechange', () => {
+        setCallConnectionStatus(pc.connectionState);
+    });
+}
+const unreadChats = new Set(JSON.parse(localStorage.getItem('unreadChats') || '[]'));
 
 // remote audio element (for voice calls autoplay handling)
 const remoteAudio = el('remote-audio');
 
-// Modified getBadge: return neutral small badge (no green)
-const getBadge = (v) => v ? `<i class="fa-solid fa-circle-check verified-badge"></i>` : '';
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+async function compressImage(file, maxWidth = 1600, quality = 0.82) {
+    if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
+    if (file.size < 350 * 1024) return file;
+
+    const bitmap = await createImageBitmap(file).catch(() => null);
+    if (!bitmap) return file;
+    const scale = Math.min(1, maxWidth / Math.max(bitmap.width, bitmap.height));
+    if (scale >= 1) {
+        bitmap.close();
+        return file;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+    if (!blob) return file;
+    const name = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+    return new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() });
+}
+
+const getBadge = (v) => v ? '<i class="fa-solid fa-circle-check verified-badge" aria-label="Верифицированный аккаунт"></i>' : '';
 
 function renderName(element, name, verified = false) {
     if (!element) return;
@@ -108,7 +196,7 @@ function renderName(element, name, verified = false) {
     if (verified) {
         const badge = document.createElement('i');
         badge.className = 'fa-solid fa-circle-check verified-badge';
-        badge.setAttribute('aria-label', 'Проверенный аккаунт');
+        badge.setAttribute('aria-label', 'Верифицированный аккаунт');
         element.appendChild(badge);
     }
 }
@@ -216,7 +304,7 @@ function notifyAboutMessage(message, chatName, chatId) {
     }
     if (!('Notification' in window)) return;
     if (Notification.permission === 'granted') {
-        new Notification(`Новое сообщение в ${chatName || 'VentaBand'}`, {
+        new Notification(`Новое сообщение в ${chatName || 'Papa Send'}`, {
             body: message.type === 'voice' ? '🎙️ Голосовое сообщение' : (message.text || 'Медиа').substring(0, 120),
             icon: document.querySelector('link[rel="apple-touch-icon"]')?.href
         });
@@ -269,7 +357,7 @@ function syncNotificationListeners() {
             if (timestamp && previousTimestamp && !isNewer) return;
             if (message.senderId === user?.uid) return;
             const otherId = chat.members?.find(memberId => memberId !== user.uid);
-            const name = chat.type === 'dm' ? chat.nicks?.[otherId] : chat.name;
+            const name = normalizeChatType(chat) === 'dm' ? chat.nicks?.[otherId] : chat.name;
             notifyAboutMessage(message, name, chat.id);
         }, (error) => {
             console.error(`Notification listener failed for chat ${chat.id}:`, error);
@@ -849,7 +937,7 @@ if (el('auth-toggle')) {
     el('auth-toggle').onclick = () => {
         const isReg = el('reg-nick').style.display === "none";
         el('reg-nick').style.display = isReg ? "block" : "none";
-        el('auth-title').innerText = isReg ? "Регистрация" : "VentaBand Pro";
+        el('auth-title').innerText = isReg ? "Регистрация" : "Papa Send";
         el('auth-toggle').innerText = isReg ? "Есть аккаунт? Войти" : "Создать аккаунт";
     };
 }
@@ -1029,7 +1117,8 @@ if (el('file-input')) {
         try {
             let url;
             if (fileType.startsWith('video/') || fileType.startsWith('image/')) {
-                url = await uploadFileToCatbox(file);
+                const uploadFile = fileType.startsWith('image/') ? await compressImage(file) : file;
+                url = await uploadFileToCatbox(uploadFile);
             } else {
                 alert('⚠️ Поддерживаются только видео и изображения');
                 return;
@@ -1072,7 +1161,7 @@ async function uploadFileToCatbox(file, { allowAudio = false } = {}) {
     if (endpoint.protocol !== 'https:' || !endpoint.hostname.startsWith('ventaband-catbox-proxy.') ||
         !endpoint.hostname.endsWith('.workers.dev') || endpoint.port ||
         endpoint.pathname !== '/' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-        throw new Error("Укажи корневой HTTPS URL своего VentaBand Catbox Worker.");
+        throw new Error("Укажи корневой HTTPS URL своего Papa Send Catbox Worker.");
     }
     const firebaseUser = auth.currentUser;
     if (!firebaseUser) throw new Error("Войди в аккаунт, чтобы загружать файлы.");
@@ -1294,7 +1383,9 @@ function renderChatList(chatDocs) {
 
     chatDocs.forEach(chatDoc => {
         const chat = chatDoc.data();
-        const isGroup = chat.type === 'group' || chat.type === 'channel';
+        const normalizedType = normalizeChatType(chat);
+        chat.type = normalizedType;
+        const isGroup = normalizedType === 'group' || normalizedType === 'channel';
         const otherId = !isGroup && Array.isArray(chat.members)
             ? chat.members.find(memberId => memberId !== user.uid)
             : null;
@@ -1303,6 +1394,8 @@ function renderChatList(chatDocs) {
 
         const row = document.createElement('div');
         row.className = 'chat-item';
+        row.dataset.chatId = chatDoc.id;
+        if (unreadChats.has(chatDoc.id)) row.classList.add('has-unread');
 
         const avatarWrap = document.createElement('div');
         avatarWrap.className = 'avatar-wrap';
@@ -1375,7 +1468,15 @@ function loadChats() {
 }
 
 window.openChat = function(id, name, avatarSource, isV, chatData) {
+    chatData.type = normalizeChatType(chatData);
     activeChatId = id;
+    unreadChats.delete(id);
+    localStorage.setItem('unreadChats', JSON.stringify([...unreadChats]));
+    const unreadRow = document.querySelector(`#ui-chats .chat-item[data-chat-id="${CSS.escape(id)}"]`);
+    if (unreadRow) {
+        unreadRow.classList.remove('has-unread');
+        unreadRow.dataset.isUnread = 'false';
+    }
     activeChatMembers = chatData.members;
     activeChatData = chatData;
     pinnedMessages[id] = chatData.pinnedMessages || [];
@@ -1453,7 +1554,7 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
         el('typing-indicator').style.display = typingUsers.length > 0 ? 'block' : 'none';
     });
 
-    const q = query(collection(db, `chats/${id}/messages`), orderBy("createdAt", "asc"), limit(100));
+    const q = query(collection(db, `chats/${id}/messages`), orderBy("createdAt", "desc"), limit(50));
     unsubMsgs = onSnapshot(q, (snap) => {
         if (activeChatId !== id) return;
         const box = el('ui-msgs');
@@ -1464,7 +1565,7 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
         deferredMedia.clear();
         let hasNewMessages = false;
 
-         snap.forEach(mDoc => {
+         [...snap.docs].reverse().forEach(mDoc => {
             const m = mDoc.data();
             const mId = mDoc.id;
              if (blockedUsers.includes(m.senderId)) return;
@@ -1473,28 +1574,29 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
             if (m.replyTo) {
                 const r = m.replyTo;
                 try {
-                    replyHtml = `<div class="reply-quote" onclick="document.getElementById('m-${r.mId}')?.scrollIntoView({behavior:'smooth'})"><b>@${r.nick}</b><br>${(r.text || '').substring(0, 80)}...</div>`;
+                    replyHtml = `<div class="reply-quote" onclick="document.getElementById('m-${escapeHtml(r.mId)}')?.scrollIntoView({behavior:'smooth'})"><b>@${escapeHtml(r.nick)}</b><br>${escapeHtml((r.text || '').substring(0, 80))}...</div>`;
                 } catch (e) { replyHtml = ''; }
             }
 
-            let content = m.text || '';
+            let content = escapeHtml(m.text || '');
             if (m.type === "image" || m.type === "video") content = '<div class="message-media-slot"></div>';
-             if (m.type === "voice") content = `<div class="voice-message"><button class="voice-play" onclick="toggleVoicePlayback(this, '${m.text}')"><i class="fa-solid fa-play"></i></button><div class="voice-wave"><span></span><span></span><span></span><span></span><span></span><span></span></div><span class="voice-duration">--:--</span><audio preload="metadata" src="${m.text}"></audio></div>`;
+             if (m.type === "voice") content = `<div class="voice-message"><button class="voice-play" onclick="toggleVoicePlayback(this, '${escapeHtml(m.text)}')"><i class="fa-solid fa-play"></i></button><div class="voice-wave"><span></span><span></span><span></span><span></span><span></span><span></span></div><span class="voice-duration">--:--</span><audio preload="metadata" src="${escapeHtml(m.text)}"></audio></div>`;
 
-            const safeText = (m.type ? 'Медиа' : (m.text || '').replace(/'/g, "\\'"));
-            const actions = `<i class="fa-solid fa-reply msg-action" onclick="setReply('${mId}', '${safeText}', '${m.senderNick || ''}')"></i>
+            const safeText = (m.type ? 'Медиа' : (m.text || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' ').replace(/`/g, '\\`'));
+            const safeNick = String(m.senderNick || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            const actions = `<i class="fa-solid fa-reply msg-action" onclick="setReply('${mId}', '${safeText}', '${safeNick}')"></i>
                 ${isMine ? `<i class="fa-solid fa-trash msg-action" onclick="deleteMsg('${mId}')"></i><i class="fa-solid fa-pen msg-action" onclick="editMsg('${mId}')"></i>` : `<i class="fa-solid fa-share msg-action" onclick="forwardMsg('${mId}')"></i>`}
                 <i class="fa-solid fa-heart msg-action" onclick="addReaction('${mId}', '❤️')"></i>`;
 
              const reactionsHtml = displayReactions(m.reactions, mId);
-            const statusBadge = m.status === 'read' ? '👁️' : m.status === 'delivered' ? '✅' : '⏱️';
+            const statusBadge = '';
             const editedBadge = m.edited ? ' <span style="font-size:11px; color:var(--text-muted);">(ред.)</span>' : '';
 
             const msgDiv = document.createElement('div');
             msgDiv.className = `message ${isMine ? 'sent' : 'received'}`;
             msgDiv.id = `m-${mId}`;
              const viewsBadge = chatData.type === 'channel' ? `<span class="message-views"><i class="fa-solid fa-eye"></i> ${m.views || 0}</span>` : '';
-             msgDiv.innerHTML = `<div class="msg-info">@${m.senderNick || 'user'} ${getBadge(m.senderVerified)} ${editedBadge} ${isMine ? statusBadge : ''} ${viewsBadge}</div><div class="bubble">${replyHtml}${content}${reactionsHtml}<div style="margin-top:6px; display:flex; gap:8px; align-items:center;">${actions}</div></div>`;
+             msgDiv.innerHTML = `<div class="msg-info">@${escapeHtml(m.senderNick || 'user')} ${getBadge(m.senderVerified)} ${editedBadge} ${isMine ? statusBadge : ''} ${viewsBadge}</div><div class="bubble">${replyHtml}${content}${reactionsHtml}<div style="margin-top:6px; display:flex; gap:8px; align-items:center;">${actions}</div></div>`;
             if (m.type === "image" || m.type === "video") {
                 const slot = msgDiv.querySelector('.message-media-slot');
                 const media = { url: m.text, type: m.type };
@@ -1538,6 +1640,8 @@ window.openChat = function(id, name, avatarSource, isV, chatData) {
 
             if (!isMine && !wasAtBottom) {
                 hasNewMessages = true;
+                unreadChats.add(id);
+                localStorage.setItem('unreadChats', JSON.stringify([...unreadChats]));
             }
         });
 
@@ -1587,9 +1691,21 @@ window.sendMsg = async () => {
     const inp = el('input-msg');
     const txt = inp?.value.trim();
     if (!txt || !activeChatId || (activeChatData?.type === 'channel' && !(activeChatData.admins || []).includes(user.uid))) return;
+    const chatId = activeChatId;
     if (inp) inp.value = '';
-    localStorage.removeItem(`draft_${activeChatId}`);
-    await updateDoc(doc(db, "chats", activeChatId), { [`typing.${user.uid}`]: false });
+    inp.style.height = '44px';
+    localStorage.removeItem(`draft_${chatId}`);
+
+    const tempId = `temp-${Date.now()}`;
+    const box = el('ui-msgs');
+    const tempMessage = document.createElement('div');
+    tempMessage.id = tempId;
+    tempMessage.className = 'message sent optimistic-message';
+    tempMessage.innerHTML = `<div class="msg-info">Отправляется...</div><div class="bubble">${escapeHtml(txt)}</div>`;
+    box?.appendChild(tempMessage);
+    box?.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+
+    await updateDoc(doc(db, "chats", chatId), { [`typing.${user.uid}`]: false });
 
     try {
         const msgObj = { 
@@ -1605,8 +1721,8 @@ window.sendMsg = async () => {
             msgObj.replyTo = replyData;
             cancelReply();
         }
-        await addDoc(collection(db, `chats/${activeChatId}/messages`), msgObj);
-        await updateDoc(doc(db, "chats", activeChatId), { lastMessage: txt });
+        await addDoc(collection(db, `chats/${chatId}/messages`), msgObj);
+        await updateDoc(doc(db, "chats", chatId), { lastMessage: txt });
 
         if (!isScrolledToBottom) {
             newMessagesCount++;
@@ -1614,15 +1730,24 @@ window.sendMsg = async () => {
         }
     } catch (e) {
         console.error(e);
+        tempMessage.classList.add('send-failed');
+        tempMessage.querySelector('.msg-info').textContent = 'Не отправлено';
+        inp.value = txt;
+        inp.dispatchEvent(new Event('input'));
     }
 };
 
 if (el('input-msg')) el('input-msg').onkeydown = (e) => {
-    if (e.key === 'Enter') sendMsg();
+    if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMsg();
+    }
 };
 
 if (el('input-msg')) {
     el('input-msg').addEventListener('input', () => {
+        el('input-msg').style.height = '44px';
+        el('input-msg').style.height = Math.min(el('input-msg').scrollHeight, 120) + 'px';
         if (activeChatId) localStorage.setItem(`draft_${activeChatId}`, el('input-msg').value);
         requestAnimationFrame(() => {
             const box = el('ui-msgs');
@@ -1763,8 +1888,6 @@ document.querySelectorAll('#message-action-sheet [data-action]').forEach(button 
 });
 
 // === WEBRTC VIDEO CALL ===
-const servers = { iceServers: [{ urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }] };
-
 window.toggleMic = () => {
     if (localStream) {
         const track = localStream.getAudioTracks()[0];
@@ -1788,28 +1911,36 @@ window.toggleCam = () => {
 };
 
 async function setupLocalMedia() {
-    try {
-        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        el('local-video').srcObject = localStream;
-    } catch (e) {
-        throw e;
+    if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Для звонков открой Papa Send через HTTPS или localhost в поддерживаемом браузере.');
     }
+    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    el('local-video').srcObject = localStream;
 }
 
 window.startCall = async () => {
-    if (!activeChatId) return;
+    if (!activeChatId || currentCallRoom) return;
     const roomId = activeChatId;
-    const members = [...activeChatMembers];
+    const members = [...new Set([...activeChatMembers, user.uid])];
+    if (members.length < 2) {
+        alert('В этом чате пока нет другого участника для звонка.');
+        return;
+    }
     currentCallRoom = roomId;
     currentCallMembers = members;
+    activeCallId = createCallId();
+    setCallConnectionStatus('connecting', 'video');
 
     try {
-        await joinCallRoom(roomId);
+        await joinCallRoom(activeCallId);
         await Promise.all(members.filter(memberId => memberId !== user.uid).map(memberId =>
             set(ref(rtdb, `ringing/${memberId}`), {
                 roomId,
                 callerNick: user.nickname,
-                timestamp: Date.now()
+                callerUid: user.uid,
+                callId: activeCallId,
+                timestamp: Date.now(),
+                type: 'video'
             })
         ));
     } catch (err) {
@@ -1822,9 +1953,10 @@ window.startCall = async () => {
 function listenForIncomingCallsRTDB() {
     onValue(ref(rtdb, `voice_ringing/${user.uid}`), (snap) => {
         const data = snap.val();
-        if (!currentCallRoom && !pendingCallType && data && (Date.now() - data.timestamp < 30000)) {
+        if (!currentCallRoom && !pendingCallType && data && data.callerUid !== user.uid && (Date.now() - data.timestamp < 45000)) {
             currentCallRoom = data.roomId;
             pendingCallType = 'voice';
+            incomingCallId = data.callId || null;
             el('caller-name').innerText = `☎️ @${data.callerNick} звонит...`;
             el('modal-incoming-call').style.display = 'flex';
         }
@@ -1832,9 +1964,10 @@ function listenForIncomingCallsRTDB() {
 
     onValue(ref(rtdb, `ringing/${user.uid}`), (snap) => {
         const data = snap.val();
-        if (!currentCallRoom && !pendingCallType && data && (Date.now() - data.timestamp < 30000)) {
+        if (!currentCallRoom && !pendingCallType && data && data.callerUid !== user.uid && (Date.now() - data.timestamp < 45000)) {
             currentCallRoom = data.roomId;
             pendingCallType = 'video';
+            incomingCallId = data.callId || null;
             el('caller-name').innerText = `📹 @${data.callerNick} приглашает в видео-звонок...`;
             el('modal-incoming-call').style.display = 'flex';
         }
@@ -1845,8 +1978,14 @@ window.answerCall = async () => {
     el('modal-incoming-call').style.display = 'none';
     const callType = pendingCallType;
     const roomId = currentCallRoom;
+    activeCallId = incomingCallId;
     pendingCallType = null;
-    if (!roomId || !['voice', 'video'].includes(callType)) return;
+    incomingCallId = null;
+    if (!roomId || !activeCallId || !['voice', 'video'].includes(callType)) {
+        currentCallRoom = null;
+        currentCallMembers = [];
+        return;
+    }
 
     try {
         await remove(ref(rtdb, `ringing/${user.uid}`));
@@ -1867,10 +2006,12 @@ window.answerCall = async () => {
             el('voice-call-screen').style.display = 'flex';
             const otherId = chat.members.find(id => id !== user.uid);
             el('voice-caller-name').innerText = '@' + (chat.type === 'dm' ? (chat.nicks?.[otherId] || 'Пользователь') : (chat.name || 'Группа'));
+            remoteAudio.muted = false;
+            setCallConnectionStatus('connecting', 'voice');
             window.startVoiceCallTimer();
-            await setupVoiceCall(roomId, currentCallMembers);
+            await setupVoiceCall(activeCallId, currentCallMembers);
         } else {
-            await joinCallRoom(roomId);
+            await joinCallRoom(activeCallId);
         }
     } catch (err) {
         console.error("Error answering call:", err);
@@ -1894,6 +2035,8 @@ window.rejectCall = async () => {
     }
     currentCallRoom = null;
     currentCallMembers = [];
+    activeCallId = null;
+    incomingCallId = null;
 };
 
 async function joinCallRoom(roomId) {
@@ -1926,9 +2069,10 @@ async function setupPeerConnection(peerUid, roomId, isInitiator) {
     if (peers[peerUid]) return;
 
     try {
-        const pc = new RTCPeerConnection(servers);
+        const pc = new RTCPeerConnection(getRtcConfiguration());
         peers[peerUid] = pc;
         peerListeners[peerUid] = [];
+        monitorCallConnection(pc);
 
         if (localStream && localStream.getTracks().length > 0) {
             localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
@@ -2065,7 +2209,7 @@ function removePeer(peerUid) {
 
 window.endCall = async () => {
     el('call-screen').style.display = 'none';
-    const roomId = currentCallRoom;
+    const roomId = activeCallId;
     callListeners.forEach(unsubscribe => unsubscribe());
     callListeners = [];
     const peerIds = Array.from(new Set([
@@ -2121,6 +2265,8 @@ window.endCall = async () => {
     ));
     currentCallRoom = null;
     currentCallMembers = [];
+    activeCallId = null;
+    incomingCallId = null;
     try {
         await remove(ref(rtdb, `ringing/${user.uid}`));
     } catch (err) {
@@ -2130,17 +2276,27 @@ window.endCall = async () => {
 
 // === VOICE CALL ===
 window.startVoiceCall = async () => {
-    if (!activeChatId) return;
+    if (!activeChatId || currentCallRoom) return;
     const roomId = activeChatId;
-    const members = [...activeChatMembers];
+    const members = [...new Set([...activeChatMembers, user.uid])];
+    if (members.length < 2) {
+        alert('В этом чате пока нет другого участника для звонка.');
+        return;
+    }
     const chatData = activeChatData;
     currentCallRoom = roomId;
     currentCallMembers = members;
+    activeCallId = createCallId();
     try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+            throw new Error('Для звонков открой Papa Send через HTTPS или localhost в поддерживаемом браузере.');
+        }
         voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
         voiceCallActive = true;
         voiceCallStartTime = Date.now();
         el('voice-call-screen').style.display = 'flex';
+        remoteAudio.muted = false;
+        setCallConnectionStatus('connecting', 'voice');
 
         const chat = chatData || (await getDoc(doc(db, "chats", roomId))).data();
         if (!chat) throw new Error("Чат не найден");
@@ -2154,13 +2310,15 @@ window.startVoiceCall = async () => {
             set(ref(rtdb, `voice_ringing/${memberId}`), {
                     roomId,
                     callerNick: user.nickname,
+                    callerUid: user.uid,
+                    callId: activeCallId,
                     timestamp: Date.now(),
                     type: 'voice'
                 })
         ));
 
         window.startVoiceCallTimer();
-        await setupVoiceCall(roomId, members);
+        await setupVoiceCall(activeCallId, members);
     } catch (e) {
         console.error("Voice call error:", e);
         await window.endVoiceCall();
@@ -2193,9 +2351,10 @@ async function setupVoicePeerConnection(peerId, roomId, isInitiator) {
     if (peers[peerId]) return;
 
     try {
-        const pc = new RTCPeerConnection(servers);
+        const pc = new RTCPeerConnection(getRtcConfiguration());
         peers[peerId] = pc;
         peerListeners[peerId] = [];
+        monitorCallConnection(pc);
 
         if (voiceStream && voiceStream.getTracks().length > 0) {
             voiceStream.getTracks().forEach(t => pc.addTrack(t, voiceStream));
@@ -2323,7 +2482,7 @@ window.endVoiceCall = async () => {
     el('voice-call-screen').style.display = 'none';
     if (remoteAudio) remoteAudio.srcObject = null;
 
-    const roomId = currentCallRoom;
+    const roomId = activeCallId;
     const peerIds = Array.from(new Set([
         ...Object.keys(peers),
         ...currentCallMembers.filter(memberId => memberId !== user.uid)
@@ -2372,6 +2531,8 @@ window.endVoiceCall = async () => {
     }
     currentCallRoom = null;
     currentCallMembers = [];
+    activeCallId = null;
+    incomingCallId = null;
 };
 
 // === SCREEN SHARE ===
@@ -2792,6 +2953,9 @@ function refreshSettingsControls() {
         onlineVisibility: el('online-visibility-setting'),
         messageSize: el('message-size-setting'),
         catboxProxyUrl: el('catbox-proxy-url'),
+        turnUrls: el('turn-server-urls'),
+        turnUsername: el('turn-server-username'),
+        turnCredential: el('turn-server-credential'),
         settingsAvatar: el('settings-avatar'),
         settingsNick: el('settings-nick')
     };
@@ -2805,6 +2969,9 @@ function refreshSettingsControls() {
         document.documentElement.style.setProperty('--message-font-size', controls.messageSize.value);
     }
     if (controls.catboxProxyUrl) controls.catboxProxyUrl.value = localStorage.getItem('catboxProxyUrl') || '';
+    if (controls.turnUrls) controls.turnUrls.value = localStorage.getItem('turnServerUrls') || '';
+    if (controls.turnUsername) controls.turnUsername.value = localStorage.getItem('turnServerUsername') || '';
+    if (controls.turnCredential) controls.turnCredential.value = localStorage.getItem('turnServerCredential') || '';
     if (controls.settingsAvatar && user) controls.settingsAvatar.innerHTML = getAvatarHtml(user);
     if (controls.settingsNick && user) controls.settingsNick.innerText = '@' + (user.nickname || 'user');
 }
@@ -2869,6 +3036,39 @@ window.toggleOnlineVisibility = async (enabled) => {
     refreshSettingsControls();
 };
 
+window.saveCallNetworkSettings = () => {
+    const rawUrls = el('turn-server-urls')?.value.trim() || '';
+    const username = el('turn-server-username')?.value.trim() || '';
+    const credential = el('turn-server-credential')?.value || '';
+    const urls = rawUrls.split(/[\n,]+/).map(url => url.trim()).filter(Boolean);
+
+    for (const url of urls) {
+        if (!/^turns?:/i.test(url)) {
+            alert('TURN-адрес должен начинаться с turn: или turns:.');
+            return;
+        }
+        try {
+            const parsed = new URL(url.replace(/^turns?:/i, 'https:'));
+            if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.hash) {
+                throw new Error('Invalid TURN URL');
+            }
+        } catch (error) {
+            alert(`Некорректный TURN-адрес: ${url}`);
+            return;
+        }
+    }
+
+    if (urls.length && (!username || !credential)) {
+        alert('Для TURN-сервера укажи имя пользователя и пароль.');
+        return;
+    }
+
+    localStorage.setItem('turnServerUrls', urls.join('\n'));
+    localStorage.setItem('turnServerUsername', username);
+    localStorage.setItem('turnServerCredential', credential);
+    alert('Настройки звонков сохранены. Новые звонки будут использовать их.');
+};
+
 window.saveCatboxProxySettings = () => {
     const proxyUrl = el('catbox-proxy-url')?.value.trim() || '';
     let endpoint;
@@ -2881,7 +3081,7 @@ window.saveCatboxProxySettings = () => {
     if (endpoint.protocol !== 'https:' || !endpoint.hostname.startsWith('ventaband-catbox-proxy.') ||
         !endpoint.hostname.endsWith('.workers.dev') || endpoint.port ||
         endpoint.pathname !== '/' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-        alert("Укажи корневой HTTPS URL своего VentaBand Catbox Worker.");
+        alert("Укажи корневой HTTPS URL своего Papa Send Catbox Worker.");
         return;
     }
     localStorage.setItem('catboxProxyUrl', endpoint.href.replace(/\/+$/, ''));
@@ -2992,7 +3192,7 @@ window.loadContacts = async () => {
         const contacts = new Map();
         snap.forEach(chatDoc => {
             const chat = chatDoc.data();
-            if (chat.type !== 'dm' || !Array.isArray(chat.members)) return;
+            if (normalizeChatType(chat) !== 'dm' || !Array.isArray(chat.members)) return;
             const otherId = chat.members.find(id => id !== user.uid);
             if (!otherId || contacts.has(otherId)) return;
             contacts.set(otherId, {
